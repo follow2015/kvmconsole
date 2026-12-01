@@ -1,0 +1,173 @@
+[project]
+name = "kvmconsole-control-plane"
+version = "0.1.0"
+description = "KVM Console greenfield engineering foundation"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "fastapi==0.165.0",
+    "uvicorn==0.55.0",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.3",
+    "sqlalchemy[asyncio]==2.1.9",
+    "alembic==1.20.1",
+    "psycopg[binary]==3.3.9",
+    "PyJWT==2.15.1",
+    "argon2-cffi==25.1.0",
+    "cryptography==48.0.1",
+    "h11==0.16.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "httpx==0.29.0",
+    "ruff==0.17.6",
+    "pyright==1.1.414",
+    "pytest-cov==7.1.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = ["smoke: 快速门禁（PR 必跑）", "slow: 慢速集成测试"]
+
+[tool.ruff]
+# ==============================================================================
+# 本文件是 backend/ 下 Python 代码的**唯一** lint/format 配置源。
+# ruff 的配置发现规则是"向上找最近的含 [tool.ruff] 的 pyproject.toml 或 ruff.toml
+# 并停止"，因此仓库根再放一个 .ruff.toml 对 backend/ **不生效**——配置只能在这里。
+#
+# 定位：绿地严格档（区别于 ipip 的存量妥协档）。本项目零历史存量，起点即开到
+# 能长期使用的档位，避免日后 ratchet 迁移。原则：
+#   1. 只选真 bug / 真安全 / 确定性缺陷，以及与 FastAPI-async 强相关的族；
+#   2. 纯风格（行宽、缩进、引号）交给 `ruff format`，不进 select；
+#   3. ignore 恒为空，豁免只走行内 `# noqa: <CODE> -- <理由>` 或 per-file-ignores。
+# ==============================================================================
+line-length = 100
+target-version = "py314"
+# 必须显式钉住：本工程是 backend/app 布局（非 src/）。不写时 ruff 按 <root>/src
+# 推断，first-party/third-party 判定错误会让 isort 误判。
+src = ["."]
+extend-exclude = [
+    ".venv",
+    ".venv314",
+    ".ruff_cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    "instance",
+    "backups",
+    "alembic/versions/archive",
+    # protoc / grpc_tools 生成物：内容由 `make gen-proto` 决定，人工改（含 ruff
+    # format 的引号统一、lint 的 F401 删 import warnings）会在下次生成时被覆盖，
+    # 且删 agent_pb2_grpc.py 的 `import warnings` 会改变 gRPC 插件版本校验行为。
+    # 必须在 extend-exclude 里彻底跳过（lint + format 都不碰），只在 lint 的
+    # per-file-ignores 豁免挡不住 format。
+    "app/agent/agent_pb2.py",
+    "app/agent/agent_pb2_grpc.py",
+]
+
+[tool.ruff.lint]
+select = [
+    # ── pycodestyle 语义子集（风格交 format）─────────────────────────
+    "E4",   # E401 一行多导入 / E402 非顶部导入（常掩盖循环依赖）
+    "E7",   # E701/E702 多语句一行；E711/E712 与 None/True 比较；E713/E714；
+            # E721 type 比较；E722 裸 except；E731 lambda 赋值；E741-E743 歧义名
+    "E9",   # E902 IO/编码错误 —— 读不了的文件必须报，否则静默漏检
+
+    # ── 真 bug ──────────────────────────────────────────────────────
+    "F",    # pyflakes：未定义名、未用导入/变量、重复定义、f-string 占位符错
+    "B",    # bugbear：B904 raise 丢链、B006 可变默认参数、B008 调用作默认值、
+            # B023 闭包捕获循环变量、B905 zip 缺 strict
+    "BLE",  # BLE001 盲捕 except —— 会吞掉 CancelledError
+    "RUF100",  # 无效/多余 noqa —— 写了就必须真的有用
+
+    # ── 安全 ────────────────────────────────────────────────────────
+    "S",    # bandit：硬编码口令、subprocess shell=True、eval/exec、
+            # 不安全反序列化、明文临时文件、绑 0.0.0.0
+
+    # ── 现代化 / 简化 ───────────────────────────────────────────────
+    "UP",   # pyupgrade：按 py314 目标改写（datetime.UTC、PEP 604、内置泛型）
+    "SIM",  # flake8-simplify
+    "C4",   # flake8-comprehensions
+    "PERF", # perflint：循环内属性查找、list 当队列
+    "RET",  # flake8-return：多余赋值再 return、不必要的 else
+
+    # ── FastAPI / async 专属（本项目最核心的两族）────────────────────
+    "ASYNC",  # async 里阻塞 IO（requests/open/sleep/subprocess）—— 会拖垮事件循环
+    "FAST",   # FAST001 冗余 response_model、FAST002 依赖未用 Annotated、
+              # FAST003 路径参数未使用。FAST002 只对带类型注解的参数生效。
+
+    # ── 时间与日志（KVM 系统高风险点）───────────────────────────────
+    "DTZ",  # 不带 tzinfo 的 datetime：计费聚合/任务超时/快照时间全靠它
+    "T20",  # print / breakpoint 残留 —— 生产必须走 logger
+    "G",    # G004 日志用 f-string（应惰性 %s 参数）
+
+    # ── 路径与测试风格 ──────────────────────────────────────────────
+    "PTH",  # flake8-use-pathlib
+    "PT",   # flake8-pytest-style
+
+    # ── 刻意未选（勿随意添加）───────────────────────────────────────
+    # "E5"：整族只有 E501 行宽。格式问题非缺陷，交给 ruff format。
+    # "W"：尾随空白由 format 处理；W605 无效转义多被 UP/F 覆盖。
+    # "RUF"（全族）：RUF001-003 是"歧义 unicode 字符"，本项目中文注释 +
+    #       全角标点会大量误报，故只取 RUF100。
+    # "N"：pep8-naming 与 FastAPI/SQLAlchemy 生态既有命名摩擦大。
+    # "ANN"：类型注解强制，需配合 mypy 才完整，待 mypy 落地一起开。
+    # "TRY"/"EM"：异常信息类，规则互相牵制，留给 review。
+]
+ignore = []
+fixable = ["ALL"]
+unfixable = []
+
+[tool.ruff.lint.per-file-ignores]
+# 注：protoc 生成物已在顶层 extend-exclude 彻底跳过，不在这里重复登记（死配置）。
+"tests/**" = [
+    "S101",        # assert —— 断言就是测试的表达方式
+    "S105", "S106", "S107",  # 假口令 fixture，非真实凭据
+    "S311",        # random：构造随机测试数据
+    "S104",        # 绑 0.0.0.0：起临时服务
+    "S108",        # /tmp 字面量：临时路径
+    "S110",        # try-except-pass：fixture teardown 清理失败不该让测试红
+    "S603", "S607",# subprocess：端到端测试拉起真实进程
+    "E402",        # 模块级 import 不在顶部：需先设环境变量再 import
+    "B011",        # assert False：哨兵
+    "B017",        # pytest.raises(Exception)：断言异常发生
+    "PT011",       # pytest.raises 未指定 match
+]
+"alembic/**" = [
+    "E402",        # alembic 模板生成，import 顺序不受控
+    "T20",
+    "INP001",
+]
+"scripts/**" = [
+    "S603", "S607",# 运维脚本调 git/systemctl 是本职
+    "T20",         # 一次性脚本 print 输出
+    "PTH123",      # 脚本里 open() 更直观
+    "INP001",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "tests", "scripts"]
+force-sort-within-sections = false
+split-on-trailing-comma = true
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.coverage.run]
+relative_files = true
+source = ["app"]

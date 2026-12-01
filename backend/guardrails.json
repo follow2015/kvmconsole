@@ -1,0 +1,67 @@
+{
+  "active_tests": [
+    "test_code_safety.py",
+    "test_foundation_boundary.py",
+    "test_logging_errors.py",
+    "test_logging_guard.py",
+    "test_pytest_entry_guard.py",
+    "test_database.py",
+    "test_persistence_boundary.py",
+    "test_operations.py",
+    "test_operation_contracts.py",
+    "test_auth.py",
+    "test_tokens.py",
+    "test_auth_boundary.py",
+    "test_node_identity.py",
+    "test_node_certificates.py",
+    "test_report_listener.py",
+    "test_release_markdown_policy.py"
+  ],
+  "pending": [
+    {
+      "path": "archive/legacy-20261130/pending-guardrails/gate_scope.py",
+      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
+      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
+    },
+    {
+      "path": "archive/legacy-20261130/pending-guardrails/generate_frontend_enums.py",
+      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
+      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
+    },
+    {
+      "path": "archive/legacy-20261130/pending-guardrails/generate_model_init.py",
+      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
+      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
+    },
+    {
+      "path": "archive/legacy-20261130/pending-guardrails/test_architecture.py",
+      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
+      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
+    },
+    {
+      "path": "archive/legacy-20261130/pending-guardrails/test_code_hygiene_gate.py",
+      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
+      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
+    },
+    {
+      "path": "archive/legacy-20261130/pending-guardrails/test_gate_integrity.py",
+      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
+      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
+    },
+    {
+      "path": "archive/legacy-20261130/pending-guardrails/test_gate_scope.py",
+      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
+      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
+    },
+    {
+      "path": "archive/legacy-20261130/pending-guardrails/test_pagination_bound_gate.py",
+      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
+      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
+    },
+    {
+      "path": "archive/legacy-20261130/pending-guardrails/test_permission_fail_open_guard.py",
+      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
+      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "include": [
+    "app"
+  ],
+  "exclude": [
+    "app/agent/agent_pb2.py",
+    "app/agent/agent_pb2_grpc.py",
+    "alembic",
+    "tests",
+    "scripts",
+    ".venv",
+    ".venv314"
+  ],
+  "typeCheckingMode": "basic",
+  "pythonVersion": "3.14",
+  "venvPath": ".",
+  "venv": ".venv",
+  "extraPaths": [
+    "."
+  ],
+  "reportMissingImports": "warning",
+  "reportMissingTypeStubs": "none",
+  "reportUnusedImport": "error",
+  "reportDuplicateImport": "error",
+  "reportUndefinedVariable": "error",
+  "reportAttributeAccessIssue": "warning"
+}

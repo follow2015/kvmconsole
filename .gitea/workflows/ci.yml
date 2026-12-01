@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  KVM_TEST_ENTRY: ci
+  KVM_GATE_SCOPE: full
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: 安装依赖
+        working-directory: backend
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements-dev.txt
+          .venv/bin/python -m pip install --no-deps -e .
+
+      # 不跑依赖真实宿主机地址的 DB 门禁：公开仓没有测试节点。
+      # 本机 skip 的 DB 用例在此明确跳过，不伪装成通过。
+      - name: 本机门禁
+        working-directory: backend
+        run: make check-all
