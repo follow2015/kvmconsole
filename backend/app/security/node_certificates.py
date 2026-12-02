@@ -8,9 +8,21 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+CONTROL_IDENTITIES = frozenset({"worker"})
+
 
 def node_uri(node_id: UUID) -> str:
     return f"spiffe://kvmconsole/nodes/{node_id}"
+
+
+def node_dns_name(node_id: UUID) -> str:
+    return f"{node_id}.nodes.kvmconsole.internal"
+
+
+def control_uri(name: str) -> str:
+    if name not in CONTROL_IDENTITIES:
+        raise ValueError("unknown control-plane identity")
+    return f"spiffe://kvmconsole/control/{name}"
 
 
 class NodeCA:
@@ -35,8 +47,15 @@ class NodeCA:
             raise ValueError("signing CA certificate required")
         self._key = key
 
-    def issue(self, node_id: UUID, csr_pem: bytes, purpose: str, days: int = 7) -> x509.Certificate:
-        if purpose not in {"CLIENT", "SERVER"} or not 7 <= days <= 30:
+    def _sign(
+        self,
+        common_name: str,
+        csr_pem: bytes,
+        names: list[x509.GeneralName],
+        usage: x509.ObjectIdentifier,
+        days: int,
+    ) -> x509.Certificate:
+        if not 7 <= days <= 30:
             raise ValueError("explicit purpose and 7..30 day validity required")
         csr = x509.load_pem_x509_csr(csr_pem)
         key = csr.public_key()
@@ -54,7 +73,7 @@ class NodeCA:
             raise ValueError("CA expires too soon")
         return (
             x509.CertificateBuilder()
-            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, str(node_id))]))
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)]))
             .issuer_name(self.certificate.subject)
             .public_key(key)
             .serial_number(x509.random_serial_number())
@@ -66,20 +85,8 @@ class NodeCA:
                 x509.AuthorityKeyIdentifier.from_issuer_public_key(self._key.public_key()),
                 critical=False,
             )
-            .add_extension(
-                x509.SubjectAlternativeName([x509.UniformResourceIdentifier(node_uri(node_id))]),
-                critical=False,
-            )
-            .add_extension(
-                x509.ExtendedKeyUsage(
-                    [
-                        ExtendedKeyUsageOID.CLIENT_AUTH
-                        if purpose == "CLIENT"
-                        else ExtendedKeyUsageOID.SERVER_AUTH
-                    ]
-                ),
-                critical=False,
-            )
+            .add_extension(x509.SubjectAlternativeName(names), critical=False)
+            .add_extension(x509.ExtendedKeyUsage([usage]), critical=False)
             .add_extension(
                 x509.KeyUsage(
                     digital_signature=True,
@@ -97,7 +104,31 @@ class NodeCA:
             .sign(self._key, hashes.SHA256())
         )
 
-    def verify(self, certificate_pem: bytes, expected_node: UUID, purpose: str) -> x509.Certificate:
+    def issue(self, node_id: UUID, csr_pem: bytes, purpose: str, days: int = 7) -> x509.Certificate:
+        if purpose not in {"CLIENT", "SERVER"}:
+            raise ValueError("explicit purpose and 7..30 day validity required")
+        names: list[x509.GeneralName] = [x509.UniformResourceIdentifier(node_uri(node_id))]
+        if purpose == "SERVER":
+            names.append(x509.DNSName(node_dns_name(node_id)))
+        usage = (
+            ExtendedKeyUsageOID.CLIENT_AUTH
+            if purpose == "CLIENT"
+            else ExtendedKeyUsageOID.SERVER_AUTH
+        )
+        return self._sign(str(node_id), csr_pem, names, usage, days)
+
+    def issue_control_client(self, name: str, csr_pem: bytes, days: int = 7) -> x509.Certificate:
+        names: list[x509.GeneralName] = [x509.UniformResourceIdentifier(control_uri(name))]
+        return self._sign(f"control-{name}", csr_pem, names, ExtendedKeyUsageOID.CLIENT_AUTH, days)
+
+    def verify(
+        self,
+        certificate_pem: bytes,
+        expected_node: UUID,
+        purpose: str,
+        *,
+        allow_legacy_server_sans: bool = False,
+    ) -> x509.Certificate:
         if purpose not in {"CLIENT", "SERVER"}:
             raise ValueError("explicit certificate purpose required")
         certificate = x509.load_pem_x509_certificate(certificate_pem)
@@ -108,17 +139,22 @@ class NodeCA:
             and certificate.not_valid_before_utc <= now < certificate.not_valid_after_utc
         ):
             raise ValueError("certificate expired or not yet valid")
-        identities = certificate.extensions.get_extension_for_class(
+        alternative_names = certificate.extensions.get_extension_for_class(
             x509.SubjectAlternativeName
-        ).value.get_values_for_type(x509.UniformResourceIdentifier)
+        ).value
+        identities = alternative_names.get_values_for_type(x509.UniformResourceIdentifier)
+        dns_names = alternative_names.get_values_for_type(x509.DNSName)
         eku = certificate.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
         expected_eku = (
             ExtendedKeyUsageOID.CLIENT_AUTH
             if purpose == "CLIENT"
             else ExtendedKeyUsageOID.SERVER_AUTH
         )
+        expected_dns = [node_dns_name(expected_node)] if purpose == "SERVER" else []
+        legacy_server = purpose == "SERVER" and not dns_names and allow_legacy_server_sans
         if (
             identities != [node_uri(expected_node)]
+            or (dns_names != expected_dns and not legacy_server)
             or list(eku) != [expected_eku]
             or certificate.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
         ):

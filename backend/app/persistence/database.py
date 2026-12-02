@@ -66,3 +66,40 @@ class NodeIdentityDatabase:
 
     async def close(self) -> None:
         await self._engine.dispose()
+
+
+class SystemDatabase:
+
+    def __init__(self, url: str, *, role: str | None = None, pool_size: int = 5) -> None:
+        self._role = role
+        self._engine = create_async_engine(
+            url, pool_pre_ping=True, pool_size=pool_size, max_overflow=0
+        )
+        self._sessions = async_sessionmaker(self._engine, expire_on_commit=False)
+
+    @asynccontextmanager
+    async def transaction(self, actor: str, trace_id: UUID) -> AsyncIterator[AsyncSession]:
+        if not actor or not isinstance(trace_id, UUID):
+            raise ValueError("trusted system actor and trace UUID required")
+        async with self._sessions() as session, session.begin():
+            record = (
+                await session.execute(
+                    text(
+                        "SELECT rolname, rolsuper, rolbypassrls,"
+                        " pg_has_role(current_user, 'kvm_system', 'MEMBER') AS member"
+                        " FROM pg_roles WHERE rolname = current_user"
+                    )
+                )
+            ).one()
+            if (
+                record.rolsuper
+                or record.rolbypassrls
+                or not record.member
+                or (self._role is not None and record.rolname != self._role)
+            ):
+                raise PermissionError("kvm_system member without SUPERUSER or BYPASSRLS required")
+            session.info.update(system_actor=actor, trace_id=trace_id)
+            yield session
+
+    async def close(self) -> None:
+        await self._engine.dispose()

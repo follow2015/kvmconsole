@@ -1,7 +1,7 @@
 PYTHON := .venv/bin/python
 export KVM_TEST_ENTRY ?= make
 export KVM_GATE_SCOPE ?= full
-.PHONY: test test-fast test-one check-contract check-docs check-secrets lint lint-fix fmt check-fmt check-types check-coverage check-all gen-api
+.PHONY: test test-fast test-one check-contract check-docs check-secrets lint lint-fix fmt check-fmt check-types check-coverage check-all gen-api gen-proto
 test:
 	$(PYTHON) -m pytest tests/ -q
 test-fast:
@@ -40,4 +40,7 @@ migrate:
 seed:
 	$(PYTHON) -m scripts.seed_foundation
 check-db:
-	KVM_REQUIRE_DB_TESTS=1 $(PYTHON) -m pytest tests/test_database.py tests/test_operations.py tests/test_auth.py tests/test_node_identity.py tests/test_report_listener.py -q
+	KVM_REQUIRE_DB_TESTS=1 $(PYTHON) -m pytest tests/test_database.py tests/test_operations.py tests/test_auth.py tests/test_node_identity.py tests/test_report_listener.py tests/test_enrollment_listener.py tests/test_node_sync.py tests/test_worker_e2e.py tests/test_go_agent_wire.py tests/test_go_agent_real_domain.py -q
+
+gen-proto:
+	scripts/gen_proto.sh

@@ -1,10 +1,12 @@
 """Bounded HTTP/1.1 over mutual TLS with database admission on every request."""
 
 import asyncio
+import json
 import ssl
 from contextlib import suppress
 from dataclasses import dataclass
-from uuid import UUID
+from typing import Literal
+from uuid import UUID, uuid4
 
 import h11
 from cryptography import x509
@@ -15,8 +17,14 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.logging import get_logger
 from app.persistence.node_identity import NodeIdentityRepository
+from app.persistence.node_sync import NodeSyncRepository
+from app.schemas.node_sync import SyncRequest
+from app.transport.framing import new_connection, read_request, respond
 
 logger = get_logger(__name__)
+
+SYNC_PATH = b"/internal/v1/sync"
+SYNC_BODY_LIMIT = 262144
 
 
 def server_context(certificate_file: str, key_file: str, ca_file: str) -> ssl.SSLContext:
@@ -52,6 +60,13 @@ class Heartbeat(BaseModel):
     protocol_version: int = Field(ge=1, le=1)
 
 
+class RotateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    csr_pem: str = Field(min_length=1, max_length=8192)
+    purpose: Literal["CLIENT", "SERVER"] = "CLIENT"
+    overlap_seconds: int = Field(default=3600, ge=60, le=86400)
+
+
 @dataclass(frozen=True)
 class Peer:
     node_id: UUID
@@ -67,6 +82,7 @@ class ReportListener:
         poll_seconds: float = 1,
         request_seconds: float = 10,
         max_connections: int = 256,
+        sync: NodeSyncRepository | None = None,
     ):
         if (
             not 0.05 <= poll_seconds <= 10
@@ -80,6 +96,7 @@ class ReportListener:
         ):
             raise ValueError("TLS 1.3 and required client certificates must be configured")
         self.identity = identity
+        self.sync = sync
         self.context = context
         self.poll_seconds = poll_seconds
         self.request_seconds = request_seconds
@@ -147,99 +164,83 @@ class ReportListener:
                 ):
                     logger.warning("revalidate error: %r", result)
 
-    async def _respond(
+    async def _route(
         self,
         protocol: h11.Connection,
         writer: asyncio.StreamWriter,
-        status: int,
+        peer: Peer,
+        request: h11.Request,
         body: bytes,
-        *,
-        close: bool = False,
     ) -> None:
-        headers = [
-            (b"content-type", b"application/json"),
-            (b"content-length", str(len(body)).encode()),
-            (b"cache-control", b"no-store"),
-        ]
-        if close:
-            headers.append((b"connection", b"close"))
-        for event in (
-            h11.Response(status_code=status, headers=headers),
-            h11.Data(data=body),
-            h11.EndOfMessage(),
-        ):
-            writer.write(protocol.send(event))
-        await writer.drain()
-
-    async def _request(
-        self, protocol: h11.Connection, reader: asyncio.StreamReader
-    ) -> tuple[h11.Request, bytes] | None:
-        request = None
-        body = bytearray()
-        async with asyncio.timeout(self.request_seconds):
-            while True:
-                event = protocol.next_event()
-                if event is h11.NEED_DATA:
-                    data = await reader.read(8192)
-                    protocol.receive_data(data)
-                elif isinstance(event, h11.ConnectionClosed):
-                    return None
-                elif isinstance(event, h11.Request):
-                    request = event
-                    if any(
-                        name.lower()
-                        in {b"transfer-encoding", b"content-encoding", b"expect", b"upgrade"}
-                        for name, _ in event.headers
-                    ):
-                        raise ValueError("unsupported HTTP framing")
-                    for name, value in event.headers:
-                        if name.lower() == b"content-length" and int(value) > 16384:
-                            raise ValueError("request too large")
-                elif isinstance(event, h11.Data):
-                    body.extend(event.data)
-                    if len(body) > 16384:
-                        raise ValueError("request too large")
-                elif isinstance(event, h11.EndOfMessage):
-                    if request is None:
-                        raise ValueError("missing HTTP request")
-                    return request, bytes(body)
-                else:
-                    raise ValueError("unsupported HTTP event")
+        target = (request.method, request.target)
+        if target == (b"GET", b"/internal/v1/identity") and not body:
+            payload = ('{"node_id":"' + str(peer.node_id) + '"}').encode()
+            await respond(protocol, writer, 200, payload)
+        elif target == (b"POST", b"/internal/v1/heartbeat"):
+            try:
+                heartbeat = Heartbeat.model_validate_json(body)
+            except ValidationError:
+                await respond(protocol, writer, 422, b'{"error":"invalid heartbeat"}')
+                return
+            async with asyncio.timeout(self.request_seconds):
+                await self.identity.heartbeat(
+                    peer.certificate, peer.node_id, heartbeat.agent_version
+                )
+            await respond(protocol, writer, 200, b'{"status":"accepted"}')
+        elif target == (b"POST", b"/internal/v1/rotate"):
+            try:
+                rotation = RotateRequest.model_validate_json(body)
+            except ValidationError:
+                await respond(protocol, writer, 422, b'{"error":"invalid rotation request"}')
+                return
+            try:
+                async with asyncio.timeout(self.request_seconds):
+                    pem = await self.identity.rotate(
+                        peer.certificate,
+                        peer.node_id,
+                        rotation.csr_pem.encode(),
+                        uuid4(),
+                        purpose=rotation.purpose,
+                        overlap_seconds=rotation.overlap_seconds,
+                    )
+            except ValueError:
+                await respond(protocol, writer, 422, b'{"error":"invalid certificate request"}')
+                return
+            await respond(protocol, writer, 200, json.dumps({"certificate_pem": pem}).encode())
+        elif target == (b"POST", SYNC_PATH) and self.sync is not None:
+            try:
+                exchange = SyncRequest.model_validate_json(body)
+            except ValidationError:
+                await respond(protocol, writer, 422, b'{"error":"invalid sync request"}')
+                return
+            try:
+                async with asyncio.timeout(self.request_seconds):
+                    result = await self.sync.sync(
+                        peer.node_id, exchange.etag, exchange.observations
+                    )
+            except PermissionError:
+                await respond(protocol, writer, 403, b'{"error":"node not admitted"}')
+                return
+            await respond(protocol, writer, 200, json.dumps(result).encode())
+        else:
+            await respond(protocol, writer, 404, b'{"error":"not found"}')
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        protocol = h11.Connection(h11.SERVER, max_incomplete_event_size=16384)
+        protocol = new_connection()
         try:
             node_id, certificate = peer_identity(writer)
             peer = Peer(node_id, certificate)
             await self._check(peer)
             self._connections[writer] = peer
             while True:
-                received = await self._request(protocol, reader)
+                received = await read_request(
+                    protocol, reader, self.request_seconds, {SYNC_PATH: SYNC_BODY_LIMIT}
+                )
                 if received is None:
                     break
                 request, body = received
                 await self._check(peer)
-                if (
-                    request.method == b"GET"
-                    and request.target == b"/internal/v1/identity"
-                    and not body
-                ):
-                    await self._respond(
-                        protocol, writer, 200, ('{"node_id":"' + str(node_id) + '"}').encode()
-                    )
-                elif request.method == b"POST" and request.target == b"/internal/v1/heartbeat":
-                    try:
-                        heartbeat = Heartbeat.model_validate_json(body)
-                    except ValidationError:
-                        await self._respond(protocol, writer, 422, b'{"error":"invalid heartbeat"}')
-                    else:
-                        async with asyncio.timeout(self.request_seconds):
-                            await self.identity.heartbeat(
-                                certificate, node_id, heartbeat.agent_version
-                            )
-                        await self._respond(protocol, writer, 200, b'{"status":"accepted"}')
-                else:
-                    await self._respond(protocol, writer, 404, b'{"error":"not found"}')
+                await self._route(protocol, writer, peer, request, body)
                 if protocol.our_state is h11.MUST_CLOSE or protocol.their_state is h11.MUST_CLOSE:
                     break
                 protocol.start_next_cycle()

@@ -15,7 +15,18 @@
     "test_node_identity.py",
     "test_node_certificates.py",
     "test_report_listener.py",
-    "test_release_markdown_policy.py"
+    "test_enrollment_listener.py",
+    "test_node_sync.py",
+    "test_worker_e2e.py",
+    "test_agent_proto_drift.py",
+    "test_release_markdown_policy.py",
+    "test_go_agent_wire.py",
+    "test_ci_workflow.py",
+    "test_service_entrypoints.py",
+    "test_least_privilege.py",
+    "test_go_agent_real_domain.py",
+    "test_release_state.py",
+    "test_review_fixes.py"
   ],
   "pending": [
     {

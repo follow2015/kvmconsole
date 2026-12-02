@@ -9,8 +9,10 @@ from app.persistence.database import AsyncSession
 from app.persistence.models import (
     AuditEvent,
     Instance,
+    InstancePlacement,
     InstanceSpec,
     InstanceStatus,
+    Node,
     OperationFence,
 )
 
@@ -134,3 +136,19 @@ class InstanceRepository:
         instance.resource_version += 1
         await session.flush()
         return instance.resource_version
+
+    async def place(
+        self, session: AsyncSession, actor: Actor, instance_id: UUID, node_id: UUID
+    ) -> None:
+        authorize(session, actor)
+        await lock_instances(session, actor.tenant_id, (instance_id,))
+        if await session.get(InstancePlacement, instance_id) is not None:
+            raise Conflict("instance is already placed")
+        node = await session.get(Node, node_id)
+        if node is None or node.status in {"DRAINING", "QUARANTINED"}:
+            raise LookupError("node is not available for placement")
+        session.add(
+            InstancePlacement(instance_id=instance_id, tenant_id=actor.tenant_id, node_id=node_id)
+        )
+        audit(session, actor, "INSTANCE_PLACED", instance_id, {"node_id": str(node_id)})
+        await session.flush()

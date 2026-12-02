@@ -153,7 +153,7 @@ async def test_real_tls_peer_heartbeat_and_forged_body_rejected(tls_environment)
                 )
             ).one()
             assert row.last_seen_at is not None
-            assert row.status == "OFFLINE"
+            assert row.status == "ONLINE"
         forged = json.dumps(
             {"agent_version": "test", "protocol_version": 1, "node_id": str(ids[1])}
         ).encode()

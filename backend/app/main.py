@@ -40,7 +40,7 @@ async def lifespan(app: FastAPI):
             await database.close()
 
 
-app = FastAPI(title=settings.app_name, version="0.0.0-foundation", lifespan=lifespan)
+app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
 app.include_router(router)
 app.add_exception_handler(Exception, unhandled_error_handler)
 app.add_exception_handler(SQLAlchemyError, db_error_handler)

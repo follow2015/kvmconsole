@@ -1,5 +1,6 @@
 """Atomic enrollment and certificate lifecycle for the dedicated identity role."""
 
+import os
 import secrets
 from datetime import timedelta
 from uuid import UUID, uuid4
@@ -120,7 +121,12 @@ class NodeIdentityRepository:
     async def _authenticate(
         self, session: AsyncSession, certificate_pem: bytes, expected_node: UUID, purpose: str
     ) -> NodeCertificate:
-        certificate = self.ca.verify(certificate_pem, expected_node, purpose)
+        certificate = self.ca.verify(
+            certificate_pem,
+            expected_node,
+            purpose,
+            allow_legacy_server_sans=os.environ.get("KVM_LEGACY_SERVER_SANS") == "1",
+        )
         node = await self._node(session, expected_node)
         record = await session.scalar(
             select(NodeCertificate).where(
@@ -243,3 +249,29 @@ class NodeIdentityRepository:
             await self._authenticate(session, certificate_pem, expected_node, "CLIENT")
             node = await self._node(session, expected_node)
             node.last_seen_at = (await session.execute(select(func.clock_timestamp()))).scalar_one()
+            if node.status == "OFFLINE":
+                node.status = "ONLINE"
+
+    async def mark_stale_offline(self, actor: str, trace: UUID, stale_seconds: int) -> list[UUID]:
+        if not 5 <= stale_seconds <= 86400:
+            raise ValueError("stale threshold must be 5..86400 seconds")
+        async with self.database.transaction(actor, trace) as session:
+            nodes = (
+                await session.scalars(
+                    select(Node)
+                    .where(
+                        Node.status == "ONLINE",
+                        Node.last_seen_at
+                        < func.clock_timestamp() - timedelta(seconds=stale_seconds),
+                    )
+                    .order_by(Node.id)
+                    .with_for_update(skip_locked=True)
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+            for node in nodes:
+                node.status = "OFFLINE"
+                system_audit(
+                    session, node.id, "NODE_STALE_OFFLINE", {"stale_seconds": stale_seconds}
+                )
+            return [node.id for node in nodes]

@@ -306,3 +306,16 @@ class NodeIdentityEvent(Identity, Base):
     node_id: Mapped[UUID] = mapped_column(ForeignKey("t_node.id"), index=True)
     action: Mapped[str] = mapped_column(String(32))
     fingerprint: Mapped[str | None] = mapped_column(String(64))
+
+
+class InstancePlacement(Base):
+    __tablename__ = "t_instance_placement"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "instance_id"], ["t_instance.tenant_id", "t_instance.id"]
+        ),
+    )
+    instance_id: Mapped[UUID] = mapped_column(primary_key=True)
+    tenant_id: Mapped[UUID] = mapped_column(index=True)
+    node_id: Mapped[UUID] = mapped_column(ForeignKey("t_node.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

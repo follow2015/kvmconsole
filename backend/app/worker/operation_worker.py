@@ -1,0 +1,426 @@
+"""Claims operations, drives them through the node Agent and settles them with explicit evidence."""
+
+import asyncio
+import json
+import time
+from contextlib import suppress
+from dataclasses import dataclass
+from uuid import UUID, uuid4
+
+import grpc
+from sqlalchemy import select, text
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.agent.client import AgentClient
+from app.agent.directory import AgentTarget, NodeDirectory, NodeUnavailable
+from app.agent import agent_pb2 as pb
+from app.domain.operations import Actor, Conflict, ErrorClass
+from app.logging import get_logger
+from app.persistence.database import SystemDatabase, TenantDatabase
+from app.persistence.models import (
+    Instance,
+    InstancePlacement,
+    InstanceSpec,
+    Operation,
+    OperationFence,
+)
+from app.persistence.operations import OperationRepository
+
+logger = get_logger(__name__)
+
+RESULT_LIMIT = 65536
+_ERROR_CLASSES = {
+    pb.ERROR_CLASS_PERMANENT: ErrorClass.PERMANENT,
+    pb.ERROR_CLASS_TRANSIENT_NO_EFFECT: ErrorClass.TRANSIENT_NO_EFFECT,
+    pb.ERROR_CLASS_RESULT_UNKNOWN: ErrorClass.RESULT_UNKNOWN,
+    pb.ERROR_CLASS_POSTPROCESS_FAILED: ErrorClass.POSTPROCESS_FAILED,
+}
+_REFUSED = {grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.PERMISSION_DENIED}
+_REJECTED = {
+    grpc.StatusCode.INVALID_ARGUMENT,
+    grpc.StatusCode.FAILED_PRECONDITION,
+    grpc.StatusCode.UNIMPLEMENTED,
+}
+
+
+class LeaseLost(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Claimed:
+    tenant_id: UUID
+    operation_id: UUID
+    type: str
+    request_hash: str
+    payload: dict
+    probe: str
+    epoch: int
+    attempt: int
+
+
+@dataclass(frozen=True)
+class Target:
+    instance_id: UUID
+    node_id: UUID
+    body: bytes
+
+
+def _json(raw: bytes) -> dict:
+    if len(raw) > RESULT_LIMIT:
+        return {"error": "result too large"}
+    try:
+        value = json.loads(raw) if raw else {}
+    except ValueError:
+        return {"error": "result is not JSON"}
+    return value if isinstance(value, dict) else {"value": value}
+
+
+class OperationWorker:
+    def __init__(
+        self,
+        tenants: TenantDatabase,
+        system: SystemDatabase,
+        operations: OperationRepository,
+        directory: NodeDirectory,
+        client: AgentClient,
+        *,
+        owner: UUID | None = None,
+        lease_seconds: int = 30,
+        wait_seconds: float = 5,
+        max_run_seconds: float = 3600,
+        unreachable_seconds: float = 120,
+        poll_seconds: float = 1,
+        max_concurrency: int = 16,
+    ):
+        if not 3 <= lease_seconds <= 3600 or not 0.05 <= wait_seconds <= 60:
+            raise ValueError("bounded lease and wait required")
+        if not 1 <= max_concurrency <= 256 or poll_seconds <= 0:
+            raise ValueError("bounded concurrency and polling required")
+        self.tenants, self.system, self.operations = tenants, system, operations
+        self.directory, self.client = directory, client
+        self.owner = owner or uuid4()
+        self.lease_seconds = lease_seconds
+        self.wait_seconds = wait_seconds
+        self.max_run_seconds = max_run_seconds
+        self.unreachable_seconds = unreachable_seconds
+        self.poll_seconds = poll_seconds
+        self._slots = asyncio.Semaphore(max_concurrency)
+        self._tasks: set[asyncio.Task] = set()
+
+    def _actor(self, tenant_id: UUID) -> Actor:
+        return Actor(tenant_id, f"worker:{self.owner}", uuid4())
+
+    async def _tenants_with(self, condition: str) -> list[UUID]:
+        async with self.system.transaction(f"worker:{self.owner}", uuid4()) as session:
+            rows = await session.scalars(
+                text(f"SELECT DISTINCT tenant_id FROM t_operation WHERE {condition}")  # noqa: S608 -- fixed literals
+            )
+            return list(rows.all())
+
+    async def _claim(self, tenant_id: UUID) -> Claimed | None:
+        actor = self._actor(tenant_id)
+        async with self.tenants.transaction(tenant_id) as session:
+            op = await self.operations.claim(session, actor, self.owner, self.lease_seconds)
+            if op is None:
+                return None
+            return Claimed(
+                tenant_id,
+                op.id,
+                op.type,
+                op.request_hash,
+                op.payload,
+                op.probe,
+                op.lease_epoch,
+                op.attempt,
+            )
+
+    async def _target(self, tenant_id: UUID, operation_id: UUID) -> Target:
+        async with self.tenants.transaction(tenant_id) as session:
+            rows = (
+                await session.execute(
+                    select(Instance, InstanceSpec, InstancePlacement)
+                    .join(OperationFence, OperationFence.resource_id == Instance.id)
+                    .join(InstanceSpec, InstanceSpec.instance_id == Instance.id)
+                    .outerjoin(InstancePlacement, InstancePlacement.instance_id == Instance.id)
+                    .where(OperationFence.operation_id == operation_id)
+                )
+            ).all()
+        if len(rows) != 1:
+            raise LookupError("operation must target exactly one instance")
+        instance, spec, placement = rows[0]
+        if placement is None:
+            raise LookupError("instance is not placed on a node")
+        body = json.dumps(
+            {
+                "resource_ref": str(instance.resource_ref),
+                "generation": instance.generation,
+                "spec": spec.payload,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        return Target(instance.id, placement.node_id, body)
+
+    def _execute_request(self, op: Claimed, target: Target) -> pb.ExecuteRequest:
+        return pb.ExecuteRequest(
+            operation_id=str(op.operation_id),
+            lease_epoch=op.epoch,
+            operation_type=op.type,
+            contract_version=1,
+            request_hash=op.request_hash,
+            instance_id=str(target.instance_id),
+            payload_json=json.dumps(
+                {"target": json.loads(target.body), "args": op.payload},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode(),
+            wait_ms=int(self.wait_seconds * 1000),
+        )
+
+    async def _finish(self, op: Claimed, result: dict, error: ErrorClass | None) -> str | None:
+        try:
+            async with self.tenants.transaction(op.tenant_id) as session:
+                return await self.operations.finish(
+                    session,
+                    self._actor(op.tenant_id),
+                    op.operation_id,
+                    self.owner,
+                    op.epoch,
+                    result,
+                    error,
+                )
+        except Conflict:
+            logger.warning("operation %s lease was lost before settling", op.operation_id)
+            return None
+
+    async def _renew(self, op: Claimed, lost: asyncio.Event) -> None:
+        while True:
+            await asyncio.sleep(self.lease_seconds / 3)
+            try:
+                async with self.tenants.transaction(op.tenant_id) as session:
+                    await self.operations.renew(
+                        session,
+                        self._actor(op.tenant_id),
+                        op.operation_id,
+                        self.owner,
+                        op.epoch,
+                        self.lease_seconds,
+                    )
+            except Conflict:
+                lost.set()
+                return
+            except SQLAlchemyError, OSError:
+                logger.warning("lease renewal failed for %s", op.operation_id)
+
+    async def _drive(
+        self, op: Claimed, target: Target, agent: AgentTarget
+    ) -> tuple[dict, ErrorClass | None]:
+        request = self._execute_request(op, target)
+        started = time.monotonic()
+        unreachable_since: float | None = None
+        delay = 0.2
+        while True:
+            if time.monotonic() - started > self.max_run_seconds:
+                return {"error": "operation exceeded its run limit"}, ErrorClass.RESULT_UNKNOWN
+            try:
+                reply = await self.client.execute(agent, request, self.wait_seconds + 5)
+            except grpc.aio.AioRpcError as exc:
+                code = exc.code()
+                if code in _REFUSED:
+                    return {"error": f"agent refused: {code.name}"}, ErrorClass.TRANSIENT_NO_EFFECT
+                if code in _REJECTED:
+                    return {"error": f"agent rejected: {code.name}", "detail": exc.details()}, (
+                        ErrorClass.PERMANENT
+                    )
+                now = time.monotonic()
+                unreachable_since = unreachable_since or now
+                if now - unreachable_since > self.unreachable_seconds:
+                    return (
+                        {"error": f"agent unreachable: {code.name}"},
+                        ErrorClass.RESULT_UNKNOWN,
+                    )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 5)
+                continue
+            unreachable_since, delay = None, 0.2
+            result = _json(reply.result_json)
+            if reply.message:
+                result.setdefault("message", reply.message)
+            if reply.state == pb.EXEC_STATE_SUCCEEDED:
+                return result, None
+            if reply.state == pb.EXEC_STATE_FAILED:
+                return result, _ERROR_CLASSES.get(reply.error_class, ErrorClass.RESULT_UNKNOWN)
+            if reply.state == pb.EXEC_STATE_INTERRUPTED:
+                return {
+                    **result,
+                    "error": "agent restarted mid-operation",
+                }, ErrorClass.RESULT_UNKNOWN
+            if reply.state != pb.EXEC_STATE_RUNNING:
+                return {**result, "error": "unrecognised agent state"}, ErrorClass.RESULT_UNKNOWN
+
+    async def _run(self, op: Claimed) -> None:
+        lost = asyncio.Event()
+        renewer = asyncio.create_task(self._renew(op, lost))
+        try:
+            try:
+                target = await self._target(op.tenant_id, op.operation_id)
+                agent = await self.directory.resolve(target.node_id)
+            except LookupError as exc:
+                await self._finish(op, {"error": str(exc)}, ErrorClass.PERMANENT)
+                return
+            except NodeUnavailable as exc:
+                await self._finish(op, {"error": str(exc)}, ErrorClass.TRANSIENT_NO_EFFECT)
+                return
+            driver = asyncio.create_task(self._drive(op, target, agent))
+            watcher = asyncio.create_task(lost.wait())
+            await asyncio.wait({driver, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            watcher.cancel()
+            if not driver.done():
+                driver.cancel()
+                with suppress(asyncio.CancelledError):
+                    await driver
+                logger.warning("operation %s abandoned: lease lost", op.operation_id)
+                return
+            result, error = driver.result()
+            await self._finish(op, result, error)
+        except SQLAlchemyError:
+            logger.exception(
+                "operation %s could not be settled; lease will expire", op.operation_id
+            )
+        finally:
+            renewer.cancel()
+            with suppress(asyncio.CancelledError):
+                await renewer
+
+    async def _spawn(self, op: Claimed) -> None:
+        async def guarded() -> None:
+            try:
+                await self._run(op)
+            finally:
+                self._slots.release()
+
+        task = asyncio.create_task(guarded())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def dispatch(self) -> int:
+        started = 0
+        for tenant_id in await self._tenants_with(
+            "state IN ('ACCEPTED','RETRY_WAIT') AND next_attempt_at <= clock_timestamp()"
+        ):
+            while True:
+                await self._slots.acquire()
+                try:
+                    op = await self._claim(tenant_id)
+                except BaseException:
+                    self._slots.release()
+                    raise
+                if op is None:
+                    self._slots.release()
+                    break
+                await self._spawn(op)
+                started += 1
+        return started
+
+    async def expire(self) -> int:
+        count = 0
+        for tenant_id in await self._tenants_with(
+            "state = 'RUNNING' AND lease_expires_at <= clock_timestamp()"
+        ):
+            async with self.tenants.transaction(tenant_id) as session:
+                count += len(await self.operations.expire(session, self._actor(tenant_id)))
+        return count
+
+    async def reconcile(self) -> int:
+        settled = 0
+        for tenant_id in await self._tenants_with("state = 'UNKNOWN'"):
+            async with self.tenants.transaction(tenant_id) as session:
+                pending = list(
+                    (
+                        await session.scalars(
+                            select(Operation)
+                            .where(Operation.state == "UNKNOWN")
+                            .order_by(Operation.id)
+                            .limit(20)
+                        )
+                    ).all()
+                )
+                items = [
+                    Claimed(
+                        tenant_id,
+                        o.id,
+                        o.type,
+                        o.request_hash,
+                        o.payload,
+                        o.probe,
+                        o.lease_epoch,
+                        o.attempt,
+                    )
+                    for o in pending
+                ]
+            for op in items:
+                settled += await self._reconcile_one(op)
+        return settled
+
+    async def _reconcile_one(self, op: Claimed) -> int:
+        try:
+            target = await self._target(op.tenant_id, op.operation_id)
+            agent = await self.directory.resolve(target.node_id)
+            reply = await self.client.probe(
+                agent,
+                pb.ProbeRequest(
+                    operation_id=str(op.operation_id),
+                    operation_type=op.type,
+                    probe=op.probe,
+                    request_hash=op.request_hash,
+                    instance_id=str(target.instance_id),
+                    payload_json=target.body,
+                ),
+                self.wait_seconds + 5,
+            )
+        except (LookupError, NodeUnavailable, grpc.aio.AioRpcError) as exc:
+            logger.info("probe for %s deferred: %s", op.operation_id, type(exc).__name__)
+            return 0
+        decision = {
+            pb.VERDICT_ACHIEVED: "ACHIEVED",
+            pb.VERDICT_NO_EFFECT_STOPPED: "NO_EFFECT_STOPPED",
+            pb.VERDICT_INDETERMINATE: "INDETERMINATE",
+        }.get(reply.verdict)
+        if decision is None:
+            return 0
+        evidence = reply.evidence.strip() or f"agent verdict {decision}"
+        try:
+            async with self.tenants.transaction(op.tenant_id) as session:
+                await self.operations.reconcile(
+                    session, self._actor(op.tenant_id), op.operation_id, evidence, decision
+                )
+        except Conflict, LookupError:
+            return 0
+        return 1
+
+    async def cycle(self) -> None:
+        await self.expire()
+        await self.reconcile()
+        await self.dispatch()
+
+    async def serve(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                await self.cycle()
+            except SQLAlchemyError, OSError:
+                logger.warning("worker cycle failed; retrying")
+            with suppress(TimeoutError):
+                async with asyncio.timeout(self.poll_seconds):
+                    await stop.wait()
+        await self.drain()
+
+    async def drain(self) -> None:
+        for task in tuple(self._tasks):
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    async def idle(self, limit_seconds: float = 30) -> None:
+        async with asyncio.timeout(limit_seconds):
+            while self._tasks:
+                await asyncio.gather(*tuple(self._tasks), return_exceptions=True)
