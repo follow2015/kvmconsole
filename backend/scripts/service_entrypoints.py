@@ -35,9 +35,17 @@ def build_report_listener(
     certificate_file: str,
     key_file: str,
     ca_file: str,
+    stale_seconds: int = 15,
+    sweep_interval: float = 5,
 ) -> tuple[ReportListener, ssl.SSLContext]:
     context = server_context(certificate_file, key_file, ca_file)
-    return ReportListener(identity, context, sync=sync), context
+    return ReportListener(
+        identity,
+        context,
+        sync=sync,
+        stale_seconds=stale_seconds,
+        sweep_interval=sweep_interval,
+    ), context
 
 
 def build_operation_worker(

@@ -83,6 +83,8 @@ class ReportListener:
         request_seconds: float = 10,
         max_connections: int = 256,
         sync: NodeSyncRepository | None = None,
+        stale_seconds: int = 15,
+        sweep_interval: float = 5,
     ):
         if (
             not 0.05 <= poll_seconds <= 10
@@ -90,6 +92,8 @@ class ReportListener:
             or not 1 <= max_connections <= 10000
         ):
             raise ValueError("bounded polling, request timeout and connection limit required")
+        if not 5 <= stale_seconds <= 86400 or not 0.5 <= sweep_interval <= 3600:
+            raise ValueError("bounded stale threshold and sweep interval required")
         if (
             context.verify_mode != ssl.CERT_REQUIRED
             or context.minimum_version < ssl.TLSVersion.TLSv1_3
@@ -101,6 +105,9 @@ class ReportListener:
         self.poll_seconds = poll_seconds
         self.request_seconds = request_seconds
         self.max_connections = max_connections
+        self.stale_seconds = stale_seconds
+        self.sweep_interval = sweep_interval
+        self._last_sweep = 0.0
         self._server: asyncio.Server | None = None
         self._connections: dict[asyncio.StreamWriter, Peer | None] = {}
         self._tasks: set[asyncio.Task] = set()
@@ -137,6 +144,18 @@ class ReportListener:
     async def _revalidate(self) -> None:
         while True:
             await asyncio.sleep(self.poll_seconds)
+
+            now = asyncio.get_running_loop().time()
+            if now - self._last_sweep >= self.sweep_interval:
+                self._last_sweep = now
+                try:
+                    stale = await self.identity.mark_stale_offline(
+                        "report-listener-sweep", uuid4(), self.stale_seconds
+                    )
+                    if stale:
+                        logger.info("marked %d stale nodes OFFLINE", len(stale))
+                except SQLAlchemyError, OSError, ValueError, TimeoutError:
+                    logger.warning("stale-offline sweep failed; will retry next interval")
 
             async def validate(writer: asyncio.StreamWriter, peer: Peer | None) -> None:
                 if peer is None:

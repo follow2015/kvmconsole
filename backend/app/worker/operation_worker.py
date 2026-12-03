@@ -1,10 +1,12 @@
 """Claims operations, drives them through the node Agent and settles them with explicit evidence."""
 
 import asyncio
+import hashlib
 import json
 import time
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import grpc
@@ -92,11 +94,22 @@ class OperationWorker:
         unreachable_seconds: float = 120,
         poll_seconds: float = 1,
         max_concurrency: int = 16,
+        reconcile_interval: float = 5,
+        max_per_tenant: int = 4,
+        cert_file: str | None = None,
+        key_file: str | None = None,
+        identity_check_interval: float = 30,
     ):
         if not 3 <= lease_seconds <= 3600 or not 0.05 <= wait_seconds <= 60:
             raise ValueError("bounded lease and wait required")
         if not 1 <= max_concurrency <= 256 or poll_seconds <= 0:
             raise ValueError("bounded concurrency and polling required")
+        if not 0.1 <= reconcile_interval <= 3600 or not 1 <= max_per_tenant <= 64:
+            raise ValueError("bounded reconcile interval and per-tenant quota required")
+        if (cert_file is None) != (key_file is None):
+            raise ValueError("cert_file and key_file must be supplied together")
+        if not 1 <= identity_check_interval <= 3600:
+            raise ValueError("bounded identity check interval required")
         self.tenants, self.system, self.operations = tenants, system, operations
         self.directory, self.client = directory, client
         self.owner = owner or uuid4()
@@ -105,6 +118,12 @@ class OperationWorker:
         self.max_run_seconds = max_run_seconds
         self.unreachable_seconds = unreachable_seconds
         self.poll_seconds = poll_seconds
+        self.reconcile_interval = reconcile_interval
+        self.max_per_tenant = max_per_tenant
+        self.cert_file = Path(cert_file) if cert_file else None
+        self.key_file = Path(key_file) if key_file else None
+        self.identity_check_interval = identity_check_interval
+        self._tenant_cursor = 0
         self._slots = asyncio.Semaphore(max_concurrency)
         self._tasks: set[asyncio.Task] = set()
 
@@ -306,10 +325,17 @@ class OperationWorker:
 
     async def dispatch(self) -> int:
         started = 0
-        for tenant_id in await self._tenants_with(
+        tenants = await self._tenants_with(
             "state IN ('ACCEPTED','RETRY_WAIT') AND next_attempt_at <= clock_timestamp()"
-        ):
-            while True:
+        )
+        if not tenants:
+            return 0
+        count = len(tenants)
+        self._tenant_cursor %= count
+        ordered = tenants[self._tenant_cursor :] + tenants[: self._tenant_cursor]
+        self._tenant_cursor = (self._tenant_cursor + 1) % count
+        for tenant_id in ordered:
+            for _ in range(self.max_per_tenant):
                 await self._slots.acquire()
                 try:
                     op = await self._claim(tenant_id)
@@ -404,15 +430,73 @@ class OperationWorker:
         await self.reconcile()
         await self.dispatch()
 
-    async def serve(self, stop: asyncio.Event) -> None:
+    async def _dispatch_loop(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
             try:
-                await self.cycle()
+                await self.expire()
+                await self.dispatch()
             except SQLAlchemyError, OSError:
-                logger.warning("worker cycle failed; retrying")
+                logger.warning("dispatch cycle failed; retrying")
             with suppress(TimeoutError):
                 async with asyncio.timeout(self.poll_seconds):
                     await stop.wait()
+
+    async def _reconcile_loop(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                await self.reconcile()
+            except SQLAlchemyError, OSError:
+                logger.warning("reconcile cycle failed; retrying")
+            with suppress(TimeoutError):
+                async with asyncio.timeout(self.reconcile_interval):
+                    await stop.wait()
+
+    async def _identity_watch(self, stop: asyncio.Event) -> None:
+        if self.cert_file is None or self.key_file is None:
+            await stop.wait()
+            return
+        fingerprint = b""
+
+        def _fingerprint() -> bytes:
+            cert = self.cert_file.read_bytes()
+            key = self.key_file.read_bytes()
+            return hashlib.sha256(cert + b"\0" + key).digest()
+
+        try:
+            fingerprint = await asyncio.to_thread(_fingerprint)
+        except OSError:
+            logger.warning("control certificate files unreadable at startup")
+        while not stop.is_set():
+            with suppress(TimeoutError):
+                async with asyncio.timeout(self.identity_check_interval):
+                    await stop.wait()
+                return
+            try:
+                current = await asyncio.to_thread(_fingerprint)
+            except OSError:
+                logger.warning("rotated control certificate unreadable; keeping current identity")
+                continue
+            if current != fingerprint:
+                try:
+                    cert = await asyncio.to_thread(self.cert_file.read_bytes)
+                    key = await asyncio.to_thread(self.key_file.read_bytes)
+                    self.client.replace_identity(cert, key)
+                except OSError, ValueError:
+                    logger.warning("failed to install rotated control certificate")
+                    continue
+                fingerprint = current
+                logger.info("installed rotated control certificate")
+
+    async def serve(self, stop: asyncio.Event) -> None:
+        main = asyncio.create_task(self._dispatch_loop(stop))
+        sweeper = asyncio.create_task(self._reconcile_loop(stop))
+        watcher = asyncio.create_task(self._identity_watch(stop))
+        try:
+            await asyncio.gather(main, sweeper, watcher)
+        finally:
+            for task in (main, sweeper, watcher):
+                task.cancel()
+            await asyncio.gather(main, sweeper, watcher, return_exceptions=True)
         await self.drain()
 
     async def drain(self) -> None:

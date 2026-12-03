@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "sync_to_deploy.py"
@@ -38,3 +41,33 @@ def test_collect_skips_unlisted_markdown() -> None:
     assert "backend/app/main.py" in picked
     assert [name for name in picked if name.lower().endswith(".md")] == []
     assert "README.md" not in picked
+
+
+def test_proto_and_shell_scripts_are_in_snapshot() -> None:
+    mod = _load()
+    picked = mod.collect(ROOT)
+    assert "proto/agent/v1/agent.proto" in picked
+    assert "backend/scripts/gen_proto.sh" in picked
+    assert "backend/scripts/check_db_local.sh" in picked
+
+
+@pytest.mark.skipif(os.name == "nt", reason="NTFS 不保存 Unix 执行位，mode 断言仅在 POSIX 有效")
+def test_stage_preserves_shell_script_exec_bit() -> None:
+    import shutil
+    import stat as stat_mod
+    import tempfile
+
+    mod = _load()
+    names = ["backend/scripts/gen_proto.sh", "backend/scripts/check_db_local.sh"]
+    with tempfile.TemporaryDirectory() as td:
+        tree = Path(td) / "tree"
+        staged = Path(td) / "staged"
+        tree.mkdir()
+        staged.mkdir()
+        for name in names + ["publish/README.md", "publish/ci.yml"]:
+            target = tree / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, target)
+        mod.stage(tree, staged, names)
+        for name in names:
+            assert (staged / name).stat().st_mode & stat_mod.S_IXUSR, name

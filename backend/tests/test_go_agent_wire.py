@@ -5,14 +5,18 @@ import hashlib
 import os
 import socket
 import subprocess
+import time
 from pathlib import Path
 from uuid import uuid4
 
+import grpc
 import psycopg
 import pytest
+from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from sqlalchemy import text
 
+from app.agent import agent_pb2 as pb
 from app.agent.client import AgentClient
 from app.agent.directory import NodeDirectory
 from app.domain.catalog import build_registry
@@ -171,6 +175,38 @@ async def go_world(request: pytest.FixtureRequest, tmp_path: Path):
     )
     world.actor, world.placed, world.node_id, world.client = actor, placed, node_id, client
     world.domain_name = domain_name
+    world.process, world.revoked_path, world.ca = process, revoked_path, ca
+    world.tmp_path, world.port = tmp_path, port
+    world.binary, world.libvirt_uri, world.log = binary, libvirt_uri, log
+
+    async def submit_go(operation_type: str, *, payload: dict | None = None) -> str:
+        async with tenants.transaction(actor.tenant_id) as session:
+            response = await operations.submit(
+                session,
+                actor,
+                uuid4().hex,
+                operation_type,
+                (placed,),
+                payload or {"domain": domain_name},
+            )
+        return response["operation_id"]
+
+    async def settle_go(operation_id: str, seconds: float = 20) -> tuple[str, str | None, dict]:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            await worker.cycle()
+            await worker.idle()
+            with psycopg.connect(raw_url()) as conn:
+                row = conn.execute(
+                    "SELECT state, error_class, result FROM t_operation WHERE id=%s",
+                    (operation_id,),
+                ).fetchone()
+            if row[0] in {"SUCCEEDED", "FAILED", "REVOKED", "NEEDS_RECONCILE", "UNKNOWN"}:
+                return row
+            await asyncio.sleep(0.2)
+        pytest.fail(f"Go operation {operation_id} did not settle")
+
+    world.submit_go, world.settle_go = submit_go, settle_go
     yield world
 
     await worker.drain()
@@ -213,3 +249,67 @@ async def test_go_agent_start_succeeds_over_wire(go_world) -> None:
     assert (state, error) == ("SUCCEEDED", None), result
     assert result["power"] == "running"
     assert isinstance(result, dict)
+
+
+async def test_go_agent_unsupported_operation_is_permanent(go_world) -> None:
+    target = await go_world.worker.directory.resolve(go_world.node_id)
+    request = pb.ExecuteRequest(
+        operation_id=str(uuid4()),
+        lease_epoch=1,
+        operation_type="INSTANCE_FORMAT",
+        contract_version=1,
+        request_hash=hashlib.sha256(b"format").hexdigest(),
+        instance_id=str(go_world.placed),
+        payload_json=b"{}",
+        wait_ms=100,
+    )
+    with pytest.raises(grpc.aio.AioRpcError) as caught:
+        await go_world.client.execute(target, request, 5)
+    assert caught.value.code() == grpc.StatusCode.UNIMPLEMENTED
+
+
+async def test_go_agent_revoked_control_cert_is_refused(go_world) -> None:
+    control_cert = go_world.client._certificate
+    serial = x509.load_pem_x509_certificate(control_cert).serial_number
+    await asyncio.to_thread(go_world.revoked_path.write_text, f"{serial:x}\n", "utf-8")
+    op = await go_world.submit_go("INSTANCE_START")
+    go_world.client.replace_identity(control_cert, go_world.client._key)
+    state, error, _ = await go_world.settle_go(op, seconds=15)
+    assert state in {"RETRY_WAIT", "UNKNOWN"}, (state, error)
+
+
+async def test_go_agent_restart_preserves_journal_across_restart(go_world) -> None:
+    op = await go_world.submit_go("INSTANCE_START")
+    await go_world.worker.dispatch()
+    await asyncio.sleep(0.5)
+    await asyncio.to_thread(go_world.process.kill)
+    await asyncio.to_thread(go_world.process.wait, 5)
+    log = await asyncio.to_thread((go_world.tmp_path / "agent-restart.log").open, "wb")
+    restarted = await asyncio.to_thread(
+        subprocess.Popen,
+        [
+            str(go_world.binary),
+            "-listen",
+            f"127.0.0.1:{go_world.port}",
+            "-journal",
+            str(go_world.tmp_path / "journal.json"),
+            "-server-cert",
+            str(go_world.tmp_path / "server.crt"),
+            "-server-key",
+            str(go_world.tmp_path / "server.key"),
+            "-node-ca",
+            str(go_world.tmp_path / "node-ca.pem"),
+            "-revocations",
+            str(go_world.revoked_path),
+            "-libvirt-uri",
+            go_world.libvirt_uri,
+        ],
+        stdout=log,
+        stderr=subprocess.STDOUT,
+    )
+    go_world.process = restarted
+    await _wait_for_port(go_world.port, restarted)
+    go_world.client.replace_identity(go_world.client._certificate, go_world.client._key)
+    state, error, result = await go_world.settle_go(op, seconds=20)
+    assert state in {"UNKNOWN", "NEEDS_RECONCILE", "SUCCEEDED"}, (state, error, result)
+    await asyncio.to_thread(log.close)

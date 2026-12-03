@@ -165,6 +165,12 @@ class Operation(Identity, Base):
             name="lease",
         ),
         Index("ix_t_operation_due", "tenant_id", "state", "next_attempt_at"),
+        Index(
+            "ix_t_operation_global_state",
+            "state",
+            "next_attempt_at",
+            "lease_expires_at",
+        ),
     )
     tenant_id: Mapped[UUID] = mapped_column(ForeignKey("t_tenant.id"))
     type: Mapped[str] = mapped_column(String(64))

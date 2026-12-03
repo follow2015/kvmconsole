@@ -1,6 +1,5 @@
 """Atomic enrollment and certificate lifecycle for the dedicated identity role."""
 
-import os
 import secrets
 from datetime import timedelta
 from uuid import UUID, uuid4
@@ -34,10 +33,20 @@ def system_audit(session: AsyncSession, node_id: UUID, action: str, detail: dict
     )
 
 
+LEGACY_SERVER_SANS_REMOVAL = "2026-12-31"
+
+
 class NodeIdentityRepository:
-    def __init__(self, database: NodeIdentityDatabase, ca: NodeCA):
+    def __init__(
+        self,
+        database: NodeIdentityDatabase,
+        ca: NodeCA,
+        *,
+        allow_legacy_server_sans: bool = False,
+    ):
         self.database = database
         self.ca = ca
+        self.allow_legacy_server_sans = allow_legacy_server_sans
 
     async def _node(self, session: AsyncSession, node_id: UUID) -> Node:
         node = await session.scalar(
@@ -125,7 +134,7 @@ class NodeIdentityRepository:
             certificate_pem,
             expected_node,
             purpose,
-            allow_legacy_server_sans=os.environ.get("KVM_LEGACY_SERVER_SANS") == "1",
+            allow_legacy_server_sans=self.allow_legacy_server_sans,
         )
         node = await self._node(session, expected_node)
         record = await session.scalar(

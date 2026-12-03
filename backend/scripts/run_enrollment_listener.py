@@ -23,7 +23,11 @@ async def run() -> None:
         os.environ["KVM_NODE_IDENTITY_DATABASE_URL"],
         role=os.environ.get("KVM_NODE_IDENTITY_ROLE", "kvm_node_identity"),
     )
-    identity = NodeIdentityRepository(database, ca)
+    identity = NodeIdentityRepository(
+        database,
+        ca,
+        allow_legacy_server_sans=os.environ.get("KVM_LEGACY_SERVER_SANS") == "1",
+    )
     listener, _ = build_enrollment_listener(
         identity=identity,
         certificate_file=os.environ["KVM_ENROLLMENT_CERT_FILE"],

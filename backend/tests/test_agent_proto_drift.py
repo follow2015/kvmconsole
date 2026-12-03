@@ -1,6 +1,7 @@
 """Generated stubs must match proto/agent/v1/agent.proto; the Worker catalog must be self-consistent."""
 
 import os
+import shutil
 import sys
 import subprocess
 from pathlib import Path
@@ -17,7 +18,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_generated_stubs_are_current(tmp_path):
     env = {**os.environ, "OUT": str(tmp_path), "PYTHON": sys.executable}
-    subprocess.run([str(ROOT / "scripts" / "gen_proto.sh")], check=True, env=env, cwd=ROOT)
+    script = ROOT / "scripts" / "gen_proto.sh"
+    if os.name == "nt":
+        bash = shutil.which("bash")
+        if bash is None:
+            pytest.skip("gen_proto.sh needs bash on Windows")
+        subprocess.run([bash, str(script)], check=True, env=env, cwd=ROOT)
+    else:
+        subprocess.run([str(script)], check=True, env=env, cwd=ROOT)
     for name in ("agent_pb2.py", "agent_pb2.pyi", "agent_pb2_grpc.py"):
         assert (tmp_path / name).read_text() == (ROOT / "app" / "agent" / name).read_text(), name
 

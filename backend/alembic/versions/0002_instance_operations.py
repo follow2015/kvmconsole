@@ -63,6 +63,7 @@ STATEMENTS = (
 	CONSTRAINT fk_t_operation_tenant_id_t_tenant FOREIGN KEY(tenant_id) REFERENCES t_tenant (id)
 )""",
     """CREATE INDEX ix_t_operation_due ON t_operation (tenant_id, state, next_attempt_at)""",
+    """CREATE INDEX ix_t_operation_global_state ON t_operation (state, next_attempt_at, lease_expires_at)""",
     """ALTER TABLE t_operation ENABLE ROW LEVEL SECURITY""",
     """ALTER TABLE t_operation FORCE ROW LEVEL SECURITY""",
     """CREATE POLICY tenant_isolation ON t_operation USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid) WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)""",

@@ -1,6 +1,14 @@
 from pathlib import Path
 
+import pytest
 
+from tests.release_assets import dev_ci_workflow, has
+
+
+@pytest.mark.skipif(
+    not dev_ci_workflow(),
+    reason="自建 Gitea CI 工作流不在公开发布快照中",
+)
 def test_ci_and_remote_gates_use_least_privilege_roles() -> None:
     root = Path(__file__).resolve().parents[2]
     workflow = (root / ".gitea" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -17,6 +25,10 @@ def test_ci_and_remote_gates_use_least_privilege_roles() -> None:
         assert "GRANT SELECT,INSERT,UPDATE,DELETE ON t_tenant,t_project" not in text
 
 
+@pytest.mark.skipif(
+    not has("docs/ops/p1-scope.md"),
+    reason="docs/ops 开发侧文档不在公开发布快照中",
+)
 def test_p1_scope_declares_unexposed_capabilities() -> None:
     scope = (Path(__file__).resolve().parents[2] / "docs" / "ops" / "p1-scope.md").read_text(
         encoding="utf-8"

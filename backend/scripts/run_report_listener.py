@@ -29,11 +29,17 @@ async def run() -> None:
         role=os.environ.get("KVM_SYSTEM_ROLE"),
     )
     listener, _ = build_report_listener(
-        identity=NodeIdentityRepository(identity_db, ca),
+        identity=NodeIdentityRepository(
+            identity_db,
+            ca,
+            allow_legacy_server_sans=os.environ.get("KVM_LEGACY_SERVER_SANS") == "1",
+        ),
         sync=NodeSyncRepository(system_db),
         certificate_file=os.environ["KVM_REPORT_CERT_FILE"],
         key_file=os.environ["KVM_REPORT_KEY_FILE"],
         ca_file=os.environ["KVM_NODE_CA_CERT_FILE"],
+        stale_seconds=int(os.environ.get("KVM_NODE_STALE_SECONDS", "15")),
+        sweep_interval=float(os.environ.get("KVM_NODE_SWEEP_INTERVAL", "5")),
     )
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

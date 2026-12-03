@@ -8,27 +8,11 @@ from uuid import uuid4
 
 from app.agent.client import AgentClient
 from app.agent.directory import NodeDirectory
-from app.domain.operations import OperationContract, OperationRegistry, RecoveryPolicy
+from app.domain.catalog import build_registry
 from app.logging import setup_logging
 from app.persistence.database import SystemDatabase, TenantDatabase
 from app.persistence.operations import OperationRepository
 from service_entrypoints import build_operation_worker
-
-
-def _registry() -> OperationRegistry:
-    return OperationRegistry(
-        (
-            OperationContract(
-                "INSTANCE_START", 1, "POWER", RecoveryPolicy.REPLAYABLE, ("INSTANCE",)
-            ),
-            OperationContract(
-                "INSTANCE_STOP", 1, "POWER", RecoveryPolicy.REPLAYABLE, ("INSTANCE",)
-            ),
-            OperationContract(
-                "INSTANCE_REBOOT", 1, "POWER", RecoveryPolicy.CONFIRM_ONLY, ("INSTANCE",)
-            ),
-        )
-    )
 
 
 async def run() -> None:
@@ -41,7 +25,7 @@ async def run() -> None:
     certificate_pem = await asyncio.to_thread(Path(os.environ["KVM_CONTROL_CERT_FILE"]).read_bytes)
     private_key_pem = await asyncio.to_thread(Path(os.environ["KVM_CONTROL_KEY_FILE"]).read_bytes)
     client = AgentClient(certificate_pem, private_key_pem)
-    operations = OperationRepository(_registry())
+    operations = OperationRepository(build_registry())
     worker = build_operation_worker(
         tenants=tenants,
         system=system,
@@ -54,6 +38,11 @@ async def run() -> None:
         unreachable_seconds=float(os.environ.get("KVM_WORKER_UNREACHABLE_SECONDS", "120")),
         poll_seconds=float(os.environ.get("KVM_WORKER_POLL_SECONDS", "1")),
         max_concurrency=int(os.environ.get("KVM_WORKER_MAX_CONCURRENCY", "16")),
+        reconcile_interval=float(os.environ.get("KVM_WORKER_RECONCILE_INTERVAL", "5")),
+        max_per_tenant=int(os.environ.get("KVM_WORKER_MAX_PER_TENANT", "4")),
+        cert_file=os.environ["KVM_CONTROL_CERT_FILE"],
+        key_file=os.environ["KVM_CONTROL_KEY_FILE"],
+        identity_check_interval=float(os.environ.get("KVM_WORKER_IDENTITY_CHECK_INTERVAL", "30")),
     )
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

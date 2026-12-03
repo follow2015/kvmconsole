@@ -1,9 +1,16 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from app.main import app
+from tests.release_assets import has
 
 
+@pytest.mark.skipif(
+    not (has("backend/README.md") and has("docs/plan") and has("agent")),
+    reason="开发侧文档/Go scaffold 不在公开发布快照中",
+)
 def test_active_docs_do_not_carry_pre_p1_stale_markers() -> None:
     root = Path(__file__).resolve().parents[2]
     files = [root / "backend" / "README.md"]

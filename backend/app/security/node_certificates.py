@@ -117,7 +117,9 @@ class NodeCA:
         )
         return self._sign(str(node_id), csr_pem, names, usage, days)
 
-    def issue_control_client(self, name: str, csr_pem: bytes, days: int = 7) -> x509.Certificate:
+    def issue_control_client(self, name: str, csr_pem: bytes, days: int = 30) -> x509.Certificate:
+        if not 7 <= days <= 30:
+            raise ValueError("control certificate validity must be 7..30 days")
         names: list[x509.GeneralName] = [x509.UniformResourceIdentifier(control_uri(name))]
         return self._sign(f"control-{name}", csr_pem, names, ExtendedKeyUsageOID.CLIENT_AUTH, days)
 

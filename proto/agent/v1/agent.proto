@@ -1,0 +1,73 @@
+// Control-plane -> node command channel (unary, inbound mTLS).
+// Execute is idempotent on (operation_id, request_hash); the Agent detaches execution from the RPC deadline.
+syntax = "proto3";
+
+package kvm.agent.v1;
+
+option go_package = "kvmconsole/agent/internal/pb;pb";
+
+service AgentCommand {
+  // Starts the operation if unknown, otherwise reports/returns the journaled outcome.
+  // Waits at most wait_ms for completion; RUNNING means "poll again with the same ids".
+  rpc Execute(ExecuteRequest) returns (ExecuteReply);
+  // Read-only judgement about whether an operation took effect; never mutates.
+  rpc Probe(ProbeRequest) returns (ProbeReply);
+}
+
+enum ExecState {
+  EXEC_STATE_UNSPECIFIED = 0;
+  EXEC_STATE_RUNNING = 1;
+  EXEC_STATE_SUCCEEDED = 2;
+  EXEC_STATE_FAILED = 3;
+  // The Agent restarted while the operation was running; its effect is unknown.
+  EXEC_STATE_INTERRUPTED = 4;
+}
+
+enum ErrorClass {
+  ERROR_CLASS_UNSPECIFIED = 0;
+  ERROR_CLASS_PERMANENT = 1;
+  ERROR_CLASS_TRANSIENT_NO_EFFECT = 2;
+  ERROR_CLASS_RESULT_UNKNOWN = 3;
+  ERROR_CLASS_POSTPROCESS_FAILED = 4;
+}
+
+message ExecuteRequest {
+  string operation_id = 1;
+  int64 lease_epoch = 2;
+  string operation_type = 3;
+  int32 contract_version = 4;
+  string request_hash = 5;
+  string instance_id = 6;
+  bytes payload_json = 7;
+  int32 wait_ms = 8;
+}
+
+message ExecuteReply {
+  ExecState state = 1;
+  ErrorClass error_class = 2;
+  bytes result_json = 3;
+  string message = 4;
+}
+
+enum Verdict {
+  VERDICT_UNSPECIFIED = 0;
+  VERDICT_ACHIEVED = 1;
+  // Journal or hypervisor proves nothing was changed and nothing is running.
+  VERDICT_NO_EFFECT_STOPPED = 2;
+  VERDICT_STILL_RUNNING = 3;
+  VERDICT_INDETERMINATE = 4;
+}
+
+message ProbeRequest {
+  string operation_id = 1;
+  string operation_type = 2;
+  string probe = 3;
+  string request_hash = 4;
+  string instance_id = 5;
+  bytes payload_json = 6;
+}
+
+message ProbeReply {
+  Verdict verdict = 1;
+  string evidence = 2;
+}
