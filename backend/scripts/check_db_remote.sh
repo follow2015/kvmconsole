@@ -16,13 +16,13 @@ cleanup() {
 trap cleanup EXIT
 "${SSH[@]}" "$HOST" "mkdir -m 700 '$REMOTE_DIR'"
 COPYFILE_DISABLE=1 tar --no-xattrs --no-fflags -czf - app alembic alembic.ini pyproject.toml requirements-dev.txt tests scripts Makefile guardrails.json openapi.json pyrightconfig.json | "${SSH[@]}" "$HOST" "tar -xzf - -C '$REMOTE_DIR'"
-"${SSH[@]}" "$HOST" bash -s -- "$TASK_ID" "$REMOTE_DIR" "$KVM_REAL_DOMAIN" "$KVM_LIBVIRT_URI" "$KVM_GO_AGENT" <<'REMOTE'
+"${SSH[@]}" "$HOST" env KVM_REAL_DOMAIN="$KVM_REAL_DOMAIN" KVM_LIBVIRT_URI="$KVM_LIBVIRT_URI" KVM_GO_AGENT="$KVM_GO_AGENT" bash -s -- "$TASK_ID" "$REMOTE_DIR" <<'REMOTE'
 set -euo pipefail
 TASK_ID="$1"
 cd "$2"
-REAL_DOMAIN="$3"
-LIBVIRT_URI="$4"
-GO_AGENT="$5"
+REAL_DOMAIN="$KVM_REAL_DOMAIN"
+LIBVIRT_URI="$KVM_LIBVIRT_URI"
+GO_AGENT="$KVM_GO_AGENT"
 runuser -u postgres -- createdb "$TASK_ID"
 # Peer-authenticated temporary superuser DB connections run as postgres.
 # Runtime uses a separate NOLOGIN, NOSUPERUSER, NOBYPASSRLS role via SET ROLE

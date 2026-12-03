@@ -71,8 +71,9 @@ def test_remote_gate_forwards_real_domain_env() -> None:
         encoding="utf-8"
     )
 
-    assert 'KVM_REAL_DOMAIN="$REAL_DOMAIN"' in script
-    assert 'KVM_LIBVIRT_URI="$LIBVIRT_URI"' in script
-    assert 'KVM_GO_AGENT="$GO_AGENT"' in script
+    assert 'env KVM_REAL_DOMAIN="$KVM_REAL_DOMAIN"' in script
+    assert 'REAL_DOMAIN="$KVM_REAL_DOMAIN"' in script
+    assert 'LIBVIRT_URI="$KVM_LIBVIRT_URI"' in script
+    assert 'GO_AGENT="$KVM_GO_AGENT"' in script
     makefile = (Path(__file__).resolve().parents[1] / "Makefile").read_text(encoding="utf-8")
     assert "tests/test_go_agent_real_domain.py" in makefile
