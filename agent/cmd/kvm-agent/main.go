@@ -1,0 +1,103 @@
+// Command kvm-agent serves the control-plane command channel over inbound mTLS.
+// The libvirt provider is wired at startup; if the daemon is unreachable the Agent still
+// starts but every operation fails closed with TRANSIENT_NO_EFFECT.
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"net"
+	"os/signal"
+	"syscall"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+
+	"kvmconsole/agent/internal/executor"
+	"kvmconsole/agent/internal/journal"
+	"kvmconsole/agent/internal/libvirtprovider"
+	"kvmconsole/agent/internal/pb"
+	"kvmconsole/agent/internal/server"
+	"kvmconsole/agent/internal/tlsconfig"
+)
+
+func main() {
+	listen := flag.String("listen", "0.0.0.0:9443", "command listener address")
+	journalPath := flag.String("journal", "/var/lib/kvm-agent/journal.json", "operation journal")
+	cert := flag.String("server-cert", "/etc/kvm-agent/server.crt", "SERVER certificate (node DNS SAN)")
+	key := flag.String("server-key", "/etc/kvm-agent/server.key", "SERVER private key")
+	ca := flag.String("node-ca", "/etc/kvm-agent/node-ca.pem", "node CA certificate")
+	libvirtURI := flag.String("libvirt-uri", "qemu:///system", "libvirt connection URI")
+	revocations := flag.String("revocations", "", "PEM CRL or hex serial list (one per line)")
+	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	j, err := journal.Open(*journalPath)
+	if err != nil {
+		log.Fatalf("journal: %v", err)
+	}
+	specs := map[string]executor.Spec{
+		"INSTANCE_START":  {Replayable: true, TargetPower: "running"},
+		"INSTANCE_STOP":   {Replayable: true, TargetPower: "stopped"},
+		"INSTANCE_REBOOT": {Replayable: false},
+	}
+	provider, err := libvirtprovider.New(*libvirtURI)
+	if err != nil {
+		log.Printf("libvirt provider unavailable (operations fail closed): %v", err)
+	}
+	exec := executor.New(ctx, j, provider, specs)
+
+	revocation, err := tlsconfig.NewRevocation(*revocations)
+	if err != nil {
+		log.Fatalf("revocation list: %v", err)
+	}
+	tlsCfg, err := tlsconfig.ServerWithRevocation(*cert, *key, *ca, revocation)
+	if err != nil {
+		log.Fatalf("tls: %v", err)
+	}
+	// TLS checks the serial at handshake; this interceptor rechecks on every RPC
+	// so revoking a worker also closes already-established connections.
+	authorize := func(
+		ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler,
+	) (any, error) {
+		_ = revocation.Reload()
+		info, ok := peer.FromContext(ctx)
+		if !ok || info.AuthInfo == nil {
+			return nil, status.Error(codes.Unauthenticated, "peer identity required")
+		}
+		tlsInfo, ok := info.AuthInfo.(credentials.TLSInfo)
+		if !ok || len(tlsInfo.State.PeerCertificates) == 0 {
+			return nil, status.Error(codes.Unauthenticated, "client certificate required")
+		}
+		if err := revocation.Check(tlsInfo.State.PeerCertificates[0]); err != nil {
+			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
+		return handler(ctx, req)
+	}
+	grpcServer := grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(tlsCfg)),
+		grpc.UnaryInterceptor(authorize),
+		grpc.MaxRecvMsgSize(262144),
+		grpc.MaxConcurrentStreams(64),
+	)
+	pb.RegisterAgentCommandServer(grpcServer, &server.Service{Exec: exec})
+
+	listener, err := net.Listen("tcp", *listen)
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
+	go func() {
+		<-ctx.Done()
+		grpcServer.GracefulStop()
+	}()
+	log.Printf("kvm-agent listening on %s", listener.Addr())
+	if err := grpcServer.Serve(listener); err != nil {
+		log.Fatalf("serve: %v", err)
+	}
+}

@@ -452,14 +452,16 @@ class OperationWorker:
                     await stop.wait()
 
     async def _identity_watch(self, stop: asyncio.Event) -> None:
-        if self.cert_file is None or self.key_file is None:
+        cert_file = self.cert_file
+        key_file = self.key_file
+        if cert_file is None or key_file is None:
             await stop.wait()
             return
         fingerprint = b""
 
         def _fingerprint() -> bytes:
-            cert = self.cert_file.read_bytes()
-            key = self.key_file.read_bytes()
+            cert = cert_file.read_bytes()
+            key = key_file.read_bytes()
             return hashlib.sha256(cert + b"\0" + key).digest()
 
         try:
@@ -478,8 +480,8 @@ class OperationWorker:
                 continue
             if current != fingerprint:
                 try:
-                    cert = await asyncio.to_thread(self.cert_file.read_bytes)
-                    key = await asyncio.to_thread(self.key_file.read_bytes)
+                    cert = await asyncio.to_thread(cert_file.read_bytes)
+                    key = await asyncio.to_thread(key_file.read_bytes)
                     self.client.replace_identity(cert, key)
                 except OSError, ValueError:
                     logger.warning("failed to install rotated control certificate")

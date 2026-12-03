@@ -43,6 +43,16 @@ def test_collect_skips_unlisted_markdown() -> None:
     assert "README.md" not in picked
 
 
+def test_go_agent_source_is_in_snapshot_without_markdown() -> None:
+    mod = _load()
+    picked = mod.collect(ROOT)
+    assert "agent/cmd/kvm-agent/main.go" in picked
+    assert "agent/internal/libvirtprovider/provider.go" in picked
+    assert "agent/go.mod" in picked
+    assert "agent/go.sum" in picked
+    assert "agent/README.md" not in picked
+
+
 def test_proto_and_shell_scripts_are_in_snapshot() -> None:
     mod = _load()
     picked = mod.collect(ROOT)
