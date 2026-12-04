@@ -25,3 +25,9 @@ def test_ci_workflow_uses_no_unavailable_marketplace_actions() -> None:
         "GRANT SELECT,INSERT,UPDATE,DELETE ON t_instance,t_instance_spec,"
         "t_instance_placement,t_instance_status" in text
     )
+    assert "go1.27.4.linux-amd64.tar.gz" in text
+    assert "libvirt-dev" in text
+    assert "/usr/local/go/bin/go mod verify" in text
+    assert "/usr/local/go/bin/go build ./..." in text
+    assert "/usr/local/go/bin/go vet ./..." in text
+    assert "/usr/local/go/bin/go test -race -count=1 ./..." in text
