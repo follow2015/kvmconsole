@@ -73,9 +73,10 @@ def test_public_ci_builds_go_without_db_coverage_gate() -> None:
     assert "go mod verify" in text
     assert "go test -race -count=1 ./..." in text
     assert "run: make check-all" not in text
-    assert (
-        "run: make test check-contract check-docs check-secrets lint check-fmt check-types" in text
-    )
+    assert "run: make test check-secrets lint check-types" in text
+    python_gate = text.split("本机 Python 门禁")[-1]
+    for dev_only_target in ("check-contract", "check-docs", "check-fmt", "check-coverage"):
+        assert dev_only_target not in python_gate
 
 
 def test_proto_and_shell_scripts_are_in_snapshot() -> None:

@@ -47,8 +47,9 @@ jobs:
           .venv/bin/python -m pip install -r requirements-dev.txt
           .venv/bin/python -m pip install --no-deps -e .
 
-      # 公开仓没有测试节点：DB 用例保持 skip；覆盖率门槛依赖真机 DB 数据，
-      # 在这里明确不跑 check-coverage，不把 skip 伪装成通过。
+      # 公开仓没有测试节点：DB 用例保持 skip；覆盖率、OpenAPI 逐字节比对、
+      # 文档引用和格式门禁都依赖开发仓资产或剥离前的源码，这里明确不跑，
+      # 不把 skip 或发布树特化差异伪装成通过。
       - name: 本机 Python 门禁
         working-directory: backend
-        run: make test check-contract check-docs check-secrets lint check-fmt check-types
+        run: make test check-secrets lint check-types
