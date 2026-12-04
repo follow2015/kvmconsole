@@ -101,6 +101,10 @@ def test_go_agent_wire_test_fails_closed_when_binary_required() -> None:
     assert "KVM_GO_AGENT" in source, "wire 测试未从环境读取 agent 路径"
 
 
+@pytest.mark.skipif(
+    not dev_ci_workflow(),
+    reason="自建 Gitea CI 工作流不在公开发布快照中（公开仓用 publish/ci.yml）",
+)
 def test_ci_builds_go_agent_before_db_gate() -> None:
     workflow = Path(__file__).resolve().parents[2] / ".gitea" / "workflows" / "ci.yml"
     text = workflow.read_text(encoding="utf-8")
