@@ -10,6 +10,9 @@ class Settings(BaseSettings):
     debug: bool = False
     database_url: SecretStr | None = None
     jwt_signing_key: SecretStr | None = None
+    image_store_dir: str = "/var/lib/kvmconsole/images"
+    image_max_bytes: int = 200 * 1024**3
+    aria2c_path: str = "aria2c"
 
 
 settings = Settings()

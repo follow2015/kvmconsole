@@ -37,4 +37,6 @@ def test_p1_scope_declares_unexposed_capabilities() -> None:
     assert "DISK" in scope
     assert "NODE" in scope
     assert "MANUAL_" in scope
-    assert "read-only" in scope.lower() or "只读" in scope
+    assert "202" in scope
+    assert "fail-closed" in scope
+    assert "allow-domain-override" in scope

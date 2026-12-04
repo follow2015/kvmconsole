@@ -6,7 +6,10 @@ from uuid import uuid4
 from app.api.routes import router
 from app.persistence.database import TenantDatabase
 from app.security.tokens import TokenCodec
+from app.domain.catalog import build_registry
 from app.services.auth import AuthService
+from app.services.images import ImageService
+from app.services.instances import InstanceService
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy.exc import SQLAlchemyError
@@ -33,6 +36,12 @@ async def lifespan(app: FastAPI):
         codec = TokenCodec(settings.jwt_signing_key)
         database = TenantDatabase(settings.database_url.get_secret_value())
         app.state.auth_service = AuthService(database, codec)
+        app.state.instance_service = InstanceService(database, build_registry())
+        app.state.image_service = ImageService(
+            database,
+            default_store_dir=settings.image_store_dir,
+            max_bytes=settings.image_max_bytes,
+        )
     try:
         yield
     finally:

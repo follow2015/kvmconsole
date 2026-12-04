@@ -52,6 +52,8 @@ func (e *ClassifiedError) Error() string { return e.Msg }
 type Provider interface {
 	Run(ctx context.Context, opType, instanceID string, payload []byte) (json.RawMessage, error)
 	PowerState(ctx context.Context, instanceID string) (string, error)
+	// Exists reports whether the hypervisor currently defines the instance (read-only).
+	Exists(ctx context.Context, instanceID string) (bool, error)
 }
 
 // Spec describes one supported operation type.
@@ -60,6 +62,9 @@ type Spec struct {
 	Replayable bool
 	// TargetPower, when set, lets probes confirm the effect from the hypervisor.
 	TargetPower string
+	// Presence ("present" or "absent"), when set, lets probes confirm the effect of operations
+	// that create or remove the instance itself.
+	Presence string
 }
 
 type ExecuteRequest struct {
@@ -114,6 +119,10 @@ func (unavailable) Run(context.Context, string, string, []byte) (json.RawMessage
 
 func (unavailable) PowerState(context.Context, string) (string, error) {
 	return "", errors.New("hypervisor provider unavailable")
+}
+
+func (unavailable) Exists(context.Context, string) (bool, error) {
+	return false, errors.New("hypervisor provider unavailable")
 }
 
 func reply(r journal.Record) Reply {
@@ -215,10 +224,21 @@ func (e *Executor) Probe(ctx context.Context, req ProbeRequest) ProbeReply {
 	case record.State == journal.Failed && ErrorClass(record.ErrorClass) == ClassTransientNoEffect:
 		return ProbeReply{VerdictNoEffectStopped, "journal: failed without effect"}
 	}
-	if target := e.specs[record.Type].TargetPower; target != "" {
-		if power, err := e.provider.PowerState(ctx, record.InstanceID); err == nil && power == target {
+	spec := e.specs[record.Type]
+	if spec.TargetPower != "" {
+		if power, err := e.provider.PowerState(ctx, record.InstanceID); err == nil && power == spec.TargetPower {
 			return ProbeReply{VerdictAchieved, "hypervisor power=" + power}
 		}
+	}
+	if spec.Presence != "" {
+		if exists, err := e.provider.Exists(ctx, record.InstanceID); err == nil && exists == (spec.Presence == "present") {
+			return ProbeReply{VerdictAchieved, "hypervisor instance " + spec.Presence}
+		}
+	}
+	if record.State == journal.Interrupted && spec.Replayable {
+		// A restart cut the attempt short and the target state is not reached; replaying an
+		// idempotent operation is safe, so the Worker may retry without operator involvement.
+		return ProbeReply{VerdictNoEffectStopped, "interrupted; target not reached; replay is idempotent"}
 	}
 	return ProbeReply{VerdictIndeterminate, "journal state " + string(record.State)}
 }

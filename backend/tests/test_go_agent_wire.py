@@ -97,6 +97,7 @@ async def go_world(request: pytest.FixtureRequest, tmp_path: Path):
             str(revoked_path),
             "-libvirt-uri",
             libvirt_uri,
+            "-allow-domain-override",
         ],
         stdout=log,
         stderr=subprocess.STDOUT,

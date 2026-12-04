@@ -32,7 +32,13 @@ func main() {
 	key := flag.String("server-key", "/etc/kvm-agent/server.key", "SERVER private key")
 	ca := flag.String("node-ca", "/etc/kvm-agent/node-ca.pem", "node CA certificate")
 	libvirtURI := flag.String("libvirt-uri", "qemu:///system", "libvirt connection URI")
+	pool := flag.String("storage-pool", "default", "libvirt storage pool with base images and instance volumes")
+	network := flag.String("network", "default", "libvirt network guests attach to")
 	revocations := flag.String("revocations", "", "PEM CRL or hex serial list (one per line)")
+	// TEST ONLY: let a payload "domain" override the instance UUID as the libvirt domain.
+	// Production launchers must leave this false so operations cannot be redirected away
+	// from the domain that Exists/PowerState probes inspect.
+	allowDomainOverride := flag.Bool("allow-domain-override", false, "test-only: allow payload domain override")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -46,10 +52,15 @@ func main() {
 		"INSTANCE_START":  {Replayable: true, TargetPower: "running"},
 		"INSTANCE_STOP":   {Replayable: true, TargetPower: "stopped"},
 		"INSTANCE_REBOOT": {Replayable: false},
+		"INSTANCE_CREATE": {Replayable: true, Presence: "present"},
+		"INSTANCE_DELETE": {Replayable: true, Presence: "absent"},
 	}
-	provider, err := libvirtprovider.New(*libvirtURI)
-	if err != nil {
+	// A nil *Provider inside the interface would not be nil, so only pass a working provider.
+	var provider executor.Provider
+	if p, err := libvirtprovider.New(*libvirtURI, libvirtprovider.Options{Pool: *pool, Network: *network, AllowDomainOverride: *allowDomainOverride}); err != nil {
 		log.Printf("libvirt provider unavailable (operations fail closed): %v", err)
+	} else {
+		provider = p
 	}
 	exec := executor.New(ctx, j, provider, specs)
 

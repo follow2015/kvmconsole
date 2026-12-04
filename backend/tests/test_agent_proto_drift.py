@@ -38,7 +38,13 @@ def test_wire_enums_match_executor_contract():
 
 def test_catalog_is_explicit_and_fail_closed():
     registry = build_registry()
-    assert {c.type for c in CONTRACTS} == {"INSTANCE_START", "INSTANCE_STOP", "INSTANCE_REBOOT"}
+    assert {c.type for c in CONTRACTS} == {
+        "INSTANCE_START",
+        "INSTANCE_STOP",
+        "INSTANCE_REBOOT",
+        "INSTANCE_CREATE",
+        "INSTANCE_DELETE",
+    }
     assert registry.get("INSTANCE_REBOOT").recovery_policy is RecoveryPolicy.CONFIRM_ONLY
     with pytest.raises(Exception, match="."):
         registry.get("INSTANCE_FORMAT")

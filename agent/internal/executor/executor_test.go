@@ -13,10 +13,11 @@ import (
 )
 
 type fakeProvider struct {
-	mu    sync.Mutex
-	calls int
-	power map[string]string
-	run   func(ctx context.Context, opType, id string) (json.RawMessage, error)
+	mu      sync.Mutex
+	calls   int
+	power   map[string]string
+	present map[string]bool
+	run     func(ctx context.Context, opType, id string) (json.RawMessage, error)
 }
 
 func (f *fakeProvider) Run(ctx context.Context, opType, id string, _ []byte) (json.RawMessage, error) {
@@ -38,7 +39,15 @@ func (f *fakeProvider) PowerState(_ context.Context, id string) (string, error) 
 	return f.power[id], nil
 }
 
+func (f *fakeProvider) Exists(_ context.Context, id string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.present[id], nil
+}
+
 var specs = map[string]Spec{
+	"INSTANCE_CREATE": {Replayable: true, Presence: "present"},
+	"INSTANCE_DELETE": {Replayable: true, Presence: "absent"},
 	"INSTANCE_START":  {Replayable: true, TargetPower: "running"},
 	"INSTANCE_REBOOT": {Replayable: false},
 }
@@ -206,8 +215,8 @@ func TestRestartRecoveryAndProbe(t *testing.T) {
 	if got, _ := e2.Execute(context.Background(), request("op", 1)); got.State != journal.Interrupted {
 		t.Fatalf("same epoch after restart: %v", got)
 	}
-	if pr := e2.Probe(context.Background(), ProbeRequest{"op", "hash"}); pr.Verdict != VerdictIndeterminate {
-		t.Fatalf("probe without evidence: %v", pr)
+	if pr := e2.Probe(context.Background(), ProbeRequest{"op", "hash"}); pr.Verdict != VerdictNoEffectStopped {
+		t.Fatalf("interrupted replayable op without effect: %v", pr)
 	}
 	p2.power["vm-1"] = "running"
 	if pr := e2.Probe(context.Background(), ProbeRequest{"op", "hash"}); pr.Verdict != VerdictAchieved {
@@ -232,5 +241,34 @@ func TestNonReplayableStaysInterrupted(t *testing.T) {
 	got, _ := e.Execute(context.Background(), r)
 	if got.State != journal.Interrupted || p.calls != 0 {
 		t.Fatalf("reboot must not be replayed: %v calls=%d", got, p.calls)
+	}
+}
+
+func TestProbeConfirmsPresenceForCreateAndDelete(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "j")
+	j, _ := journal.Open(path)
+	j.Put("create", journal.Record{Hash: "hash", Epoch: 1, Type: "INSTANCE_CREATE", InstanceID: "vm-1", State: journal.Interrupted})
+	j.Put("delete", journal.Record{Hash: "hash", Epoch: 1, Type: "INSTANCE_DELETE", InstanceID: "vm-1", State: journal.Interrupted})
+	p := &fakeProvider{power: map[string]string{}, present: map[string]bool{}}
+	e, _ := newExecutor(t, path, p)
+	probe := func(id string) Verdict {
+		return e.Probe(context.Background(), ProbeRequest{id, "hash"}).Verdict
+	}
+	if probe("create") != VerdictNoEffectStopped || probe("delete") != VerdictAchieved {
+		t.Fatalf("absent instance: create=%v delete=%v", probe("create"), probe("delete"))
+	}
+	p.present["vm-1"] = true
+	if probe("create") != VerdictAchieved || probe("delete") != VerdictNoEffectStopped {
+		t.Fatalf("present instance: create=%v delete=%v", probe("create"), probe("delete"))
+	}
+}
+
+func TestNonReplayableInterruptedStaysIndeterminate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "j")
+	j, _ := journal.Open(path)
+	j.Put("op", journal.Record{Hash: "hash", Epoch: 1, Type: "INSTANCE_REBOOT", InstanceID: "vm-1", State: journal.Interrupted})
+	e, _ := newExecutor(t, path, &fakeProvider{power: map[string]string{}})
+	if pr := e.Probe(context.Background(), ProbeRequest{"op", "hash"}); pr.Verdict != VerdictIndeterminate {
+		t.Fatalf("reboot must never be declared safe to replay: %v", pr)
 	}
 }

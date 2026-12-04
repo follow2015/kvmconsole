@@ -35,6 +35,7 @@ class ResourceQueries:
                 "project_id": row.project_id,
                 "generation": row.generation,
                 "resource_version": row.resource_version,
+                "lifecycle": row.lifecycle,
                 "desired": spec.payload,
                 "observed_generation": status.observed_generation,
                 "observed_state": status.observed_state,

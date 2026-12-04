@@ -6,22 +6,45 @@ package libvirtprovider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"libvirt.org/go/libvirt"
 
+	"kvmconsole/agent/internal/domainxml"
 	"kvmconsole/agent/internal/executor"
 )
 
 // Provider opens a short-lived libvirt connection per operation. This avoids sharing
 // a connection across concurrent RPCs while keeping each call's error classification local.
 type Provider struct {
-	uri string
+	uri                 string
+	pool                string
+	network             string
+	allowDomainOverride bool
+}
+
+// Options names the libvirt storage pool holding base images and per-instance volumes, and the
+// libvirt network guests attach to. Empty values select libvirt's conventional "default".
+// AllowDomainOverride is a TEST-ONLY escape hatch: with it set, a payload "domain" field may
+// address a fixture domain instead of the instance UUID. Production leaves it false so callers
+// cannot redirect an operation to an arbitrary domain (and diverge from the read-only probes,
+// which always key off the instance UUID).
+type Options struct {
+	Pool                string
+	Network             string
+	AllowDomainOverride bool
 }
 
 // New validates that the libvirt daemon is reachable. An unreachable daemon is a startup
 // error: callers may still run the Agent without a provider, but only in fail-closed mode.
-func New(uri string) (*Provider, error) {
+func New(uri string, opts Options) (*Provider, error) {
+	if opts.Pool == "" {
+		opts.Pool = "default"
+	}
+	if opts.Network == "" {
+		opts.Network = "default"
+	}
 	if uri == "" {
 		uri = "qemu:///system"
 	}
@@ -30,14 +53,18 @@ func New(uri string) (*Provider, error) {
 		return nil, fmt.Errorf("connect libvirt at %s: %w", uri, err)
 	}
 	_, _ = conn.Close()
-	return &Provider{uri: uri}, nil
+	return &Provider{
+		uri: uri, pool: opts.Pool, network: opts.Network,
+		allowDomainOverride: opts.AllowDomainOverride,
+	}, nil
 }
 
-// domainName lets an integrator address a fixture domain without changing the
-// platform's instance UUID contract. An empty or malformed payload falls back
-// to the instance ID, so the default path stays strict.
-func domainName(instanceID string, payload []byte) string {
-	if len(payload) == 0 {
+// domainName resolves the libvirt domain for an operation. Production is strict: the domain is
+// always the instance UUID, matching the read-only Exists/PowerState probes. Only a test-only
+// provider (AllowDomainOverride) may read "domain" from the payload to address a fixture domain;
+// that path must never be enabled by a production launcher.
+func (p *Provider) domainName(instanceID string, payload []byte) string {
+	if !p.allowDomainOverride || len(payload) == 0 {
 		return instanceID
 	}
 	var options struct {
@@ -56,6 +83,28 @@ func domainName(instanceID string, payload []byte) string {
 		return options.Args.Domain
 	}
 	return instanceID
+}
+
+func missing(err error) bool {
+	var lerr libvirt.Error
+	return errors.As(err, &lerr) && lerr.Code == libvirt.ERR_NO_DOMAIN
+}
+
+// lookup separates "no such domain" (found=false) from every other libvirt failure.
+func (p *Provider) lookup(name string) (domain *libvirt.Domain, conn *libvirt.Connect, found bool, err error) {
+	conn, err = libvirt.NewConnect(p.uri)
+	if err != nil {
+		return nil, nil, false, unknown("libvirt connect failed: %v", err)
+	}
+	domain, err = conn.LookupDomainByName(name)
+	if err != nil {
+		_, _ = conn.Close()
+		if missing(err) {
+			return nil, nil, false, nil
+		}
+		return nil, nil, false, unknown("lookup domain %s: %v", name, err)
+	}
+	return domain, conn, true, nil
 }
 
 func (p *Provider) domain(instanceID string) (*libvirt.Domain, *libvirt.Connect, error) {
@@ -101,7 +150,13 @@ func (p *Provider) Run(
 	if err := ctx.Err(); err != nil {
 		return nil, &executor.ClassifiedError{Class: executor.ClassTransientNoEffect, Msg: err.Error()}
 	}
-	domain, conn, err := p.domain(domainName(instanceID, payload))
+	switch opType {
+	case "INSTANCE_CREATE":
+		return p.create(p.domainName(instanceID, payload), payload)
+	case "INSTANCE_DELETE":
+		return p.remove(p.domainName(instanceID, payload))
+	}
+	domain, conn, err := p.domain(p.domainName(instanceID, payload))
 	if err != nil {
 		return nil, err
 	}
@@ -149,6 +204,193 @@ func (p *Provider) Run(
 			Msg:   fmt.Sprintf("operation %s is not supported by the libvirt provider", opType),
 		}
 	}
+}
+
+// create provisions a conventional guest: a copy-on-write qcow2 overlay of the base image in
+// the storage pool, a KVM domain on the libvirt network, then starts it. Every step is
+// idempotent, so an interrupted attempt can be replayed: an existing volume is reused and an
+// existing domain is only started if it is shut off.
+func (p *Provider) create(name string, payload []byte) (json.RawMessage, error) {
+	spec, err := domainxml.ParseSpec(payload)
+	if err != nil {
+		return nil, &executor.ClassifiedError{Class: executor.ClassPermanent, Msg: err.Error()}
+	}
+	conn, err := libvirt.NewConnect(p.uri)
+	if err != nil {
+		return nil, &executor.ClassifiedError{
+			Class: executor.ClassTransientNoEffect, Msg: fmt.Sprintf("libvirt connect failed: %v", err),
+		}
+	}
+	defer func() { _, _ = conn.Close() }()
+
+	if domain, err := conn.LookupDomainByName(name); err == nil {
+		defer func() { _ = domain.Free() }()
+		return startIfStopped(domain)
+	} else if !missing(err) {
+		return nil, unknown("lookup domain %s: %v", name, err)
+	}
+
+	diskPath, err := p.ensureVolume(conn, name, spec)
+	if err != nil {
+		return nil, err
+	}
+	domain, err := conn.DomainDefineXML(domainxml.Domain(name, diskPath, p.network, spec))
+	if err != nil {
+		return nil, unknown("define domain: %v", err)
+	}
+	defer func() { _ = domain.Free() }()
+	if err := domain.Create(); err != nil {
+		// Roll the definition back so a replay starts clean; if that fails the effect is unknown.
+		if undefineErr := domain.Undefine(); undefineErr != nil {
+			return nil, unknown("start domain: %v; rollback failed: %v", err, undefineErr)
+		}
+		return nil, &executor.ClassifiedError{
+			Class: executor.ClassTransientNoEffect, Msg: fmt.Sprintf("start domain: %v", err),
+		}
+	}
+	return json.RawMessage(`{"created":true}`), nil
+}
+
+func startIfStopped(domain *libvirt.Domain) (json.RawMessage, error) {
+	active, err := domain.IsActive()
+	if err != nil {
+		return nil, unknown("read domain state: %v", err)
+	}
+	if !active {
+		if err := domain.Create(); err != nil {
+			return nil, unknown("start existing domain: %v", err)
+		}
+	}
+	return json.RawMessage(`{"created":true,"noop":true}`), nil
+}
+
+// ensureVolume returns the path of the instance's disk, creating the overlay when absent.
+func (p *Provider) ensureVolume(conn *libvirt.Connect, name string, spec domainxml.Spec) (string, error) {
+	pool, err := conn.LookupStoragePoolByName(p.pool)
+	if err != nil {
+		return "", &executor.ClassifiedError{
+			Class: executor.ClassPermanent, Msg: fmt.Sprintf("storage pool %s not available: %v", p.pool, err),
+		}
+	}
+	defer func() { _ = pool.Free() }()
+
+	volume, err := pool.LookupStorageVolByName(domainxml.VolumeName(name))
+	if err != nil {
+		var lerr libvirt.Error
+		if !errors.As(err, &lerr) || lerr.Code != libvirt.ERR_NO_STORAGE_VOL {
+			return "", unknown("lookup volume: %v", err)
+		}
+		base, err := pool.LookupStorageVolByName(domainxml.BaseVolumeName(spec.Image))
+		if err != nil {
+			return "", &executor.ClassifiedError{
+				Class: executor.ClassPermanent, Msg: fmt.Sprintf("base image %s not found in pool %s", spec.Image, p.pool),
+			}
+		}
+		defer func() { _ = base.Free() }()
+		basePath, err := base.GetPath()
+		if err != nil {
+			return "", unknown("read base image path: %v", err)
+		}
+		volume, err = pool.StorageVolCreateXML(domainxml.Volume(name, spec, basePath), 0)
+		if err != nil {
+			// A leftover volume is reused on replay, so a failed creation has no lasting effect.
+			return "", &executor.ClassifiedError{
+				Class: executor.ClassTransientNoEffect, Msg: fmt.Sprintf("create volume: %v", err),
+			}
+		}
+	}
+	defer func() { _ = volume.Free() }()
+	path, err := volume.GetPath()
+	if err != nil {
+		return "", unknown("read volume path: %v", err)
+	}
+	return path, nil
+}
+
+// removeVolume deletes the per-instance overlay after the domain is gone. A missing
+// volume is a successful no-op so a replay of a partially completed DELETE settles cleanly.
+// The base image is never touched: it is shared by every instance of that image.
+func (p *Provider) removeVolume(name string) error {
+	conn, err := libvirt.NewConnect(p.uri)
+	if err != nil {
+		return unknown("libvirt connect for volume cleanup: %v", err)
+	}
+	defer func() { _, _ = conn.Close() }()
+	pool, err := conn.LookupStoragePoolByName(p.pool)
+	if err != nil {
+		return &executor.ClassifiedError{
+			Class: executor.ClassPermanent,
+			Msg:   fmt.Sprintf("storage pool %s unavailable for cleanup: %v", p.pool, err),
+		}
+	}
+	defer func() { _ = pool.Free() }()
+	volume, err := pool.LookupStorageVolByName(domainxml.VolumeName(name))
+	if err != nil {
+		var lerr libvirt.Error
+		if errors.As(err, &lerr) && lerr.Code == libvirt.ERR_NO_STORAGE_VOL {
+			return nil
+		}
+		return unknown("lookup volume for cleanup: %v", err)
+	}
+	defer func() { _ = volume.Free() }()
+	if err := volume.Delete(0); err != nil {
+		var lerr libvirt.Error
+		if errors.As(err, &lerr) && lerr.Code == libvirt.ERR_NO_STORAGE_VOL {
+			return nil
+		}
+		return unknown("delete volume: %v", err)
+	}
+	return nil
+}
+
+// remove undefines the domain (stopping it first) and deletes its overlay; an absent
+// domain is a successful no-op. Cleanup is idempotent: a replay after a partially
+// completed DELETE still removes a leftover overlay.
+func (p *Provider) remove(name string) (json.RawMessage, error) {
+	domain, conn, found, err := p.lookup(name)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		if err := p.removeVolume(name); err != nil {
+			return nil, err
+		}
+		return json.RawMessage(`{"deleted":true,"noop":true}`), nil
+	}
+	defer func() { _ = domain.Free() }()
+	defer func() { _, _ = conn.Close() }()
+	active, err := domain.IsActive()
+	if err != nil {
+		return nil, unknown("read domain state: %v", err)
+	}
+	if active {
+		if err := domain.Destroy(); err != nil {
+			return nil, unknown("destroy domain: %v", err)
+		}
+	}
+	flags := libvirt.DOMAIN_UNDEFINE_MANAGED_SAVE | libvirt.DOMAIN_UNDEFINE_SNAPSHOTS_METADATA |
+		libvirt.DOMAIN_UNDEFINE_NVRAM
+	if err := domain.UndefineFlags(flags); err != nil {
+		return nil, unknown("undefine domain: %v", err)
+	}
+	if err := p.removeVolume(name); err != nil {
+		return nil, err
+	}
+	return json.RawMessage(`{"deleted":true,"volume_removed":true}`), nil
+}
+
+// Exists reports whether a domain is defined; used by read-only probes.
+func (p *Provider) Exists(ctx context.Context, instanceID string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	domain, conn, found, err := p.lookup(instanceID)
+	if err != nil || !found {
+		return false, err
+	}
+	_ = domain.Free()
+	_, _ = conn.Close()
+	return true, nil
 }
 
 // PowerState reports the hypervisor's current view for read-only probes.

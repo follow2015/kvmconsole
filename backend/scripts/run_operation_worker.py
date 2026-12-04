@@ -7,12 +7,18 @@ from pathlib import Path
 from uuid import uuid4
 
 from app.agent.client import AgentClient
+from app.config import settings
 from app.agent.directory import NodeDirectory
 from app.domain.catalog import build_registry
-from app.logging import setup_logging
+from app.logging import get_logger, setup_logging
 from app.persistence.database import SystemDatabase, TenantDatabase
 from app.persistence.operations import OperationRepository
+from app.worker.faults import FaultPoints
+from app.worker.image_fetch import ImageFetchWorker
 from service_entrypoints import build_operation_worker
+
+
+logger = get_logger(__name__)
 
 
 async def run() -> None:
@@ -24,6 +30,9 @@ async def run() -> None:
     )
     certificate_pem = await asyncio.to_thread(Path(os.environ["KVM_CONTROL_CERT_FILE"]).read_bytes)
     private_key_pem = await asyncio.to_thread(Path(os.environ["KVM_CONTROL_KEY_FILE"]).read_bytes)
+    faults = FaultPoints.from_environment()
+    if faults is not None:
+        logger.warning("FAULT INJECTION ENABLED: %s", sorted(faults.armed))
     client = AgentClient(certificate_pem, private_key_pem)
     operations = OperationRepository(build_registry())
     worker = build_operation_worker(
@@ -38,6 +47,7 @@ async def run() -> None:
         unreachable_seconds=float(os.environ.get("KVM_WORKER_UNREACHABLE_SECONDS", "120")),
         poll_seconds=float(os.environ.get("KVM_WORKER_POLL_SECONDS", "1")),
         max_concurrency=int(os.environ.get("KVM_WORKER_MAX_CONCURRENCY", "16")),
+        faults=faults,
         reconcile_interval=float(os.environ.get("KVM_WORKER_RECONCILE_INTERVAL", "5")),
         max_per_tenant=int(os.environ.get("KVM_WORKER_MAX_PER_TENANT", "4")),
         cert_file=os.environ["KVM_CONTROL_CERT_FILE"],
@@ -53,7 +63,13 @@ async def run() -> None:
             pass
         async with system.transaction("worker-start", uuid4()):
             pass
-        await worker.serve(stop)
+        images = ImageFetchWorker(
+            system,
+            default_store_dir=settings.image_store_dir,
+            aria2c=settings.aria2c_path,
+            max_bytes=settings.image_max_bytes,
+        )
+        await asyncio.gather(worker.serve(stop), images.serve(stop))
     finally:
         await client.close()
         await tenants.close()

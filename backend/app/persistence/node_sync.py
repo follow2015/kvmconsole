@@ -41,7 +41,7 @@ class NodeSyncRepository:
                     select(Instance, InstanceSpec)
                     .join(InstancePlacement, InstancePlacement.instance_id == Instance.id)
                     .join(InstanceSpec, InstanceSpec.instance_id == Instance.id)
-                    .where(InstancePlacement.node_id == node_id)
+                    .where(InstancePlacement.node_id == node_id, Instance.lifecycle != "DELETED")
                     .order_by(Instance.id)
                 )
             ).all()

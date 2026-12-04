@@ -1,5 +1,5 @@
 .PHONY: test vet gen-pb build
-CORE = ./internal/journal ./internal/executor ./internal/tlsconfig
+CORE = ./internal/journal ./internal/executor ./internal/tlsconfig ./internal/domainxml
 
 # Verified in the authoring sandbox (stdlib only).
 test:

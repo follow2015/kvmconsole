@@ -38,6 +38,10 @@ CONFIG_LOCK_CONFLICT = (3014, "配置变更冲突：实例正在变更中，请�
 IMAGE_NOT_FOUND = (3015, "镜像不存在")
 NODE_NOT_FOUND = (3016, "目标节点不存在")
 OPERATION_NOT_FOUND = (3017, "操作不存在")
+IMAGE_NAME_CONFLICT = (3018, "镜像名称已存在")
+IMAGE_INVALID = (3019, "镜像内容或来源不合法")
+IMAGE_HASH_MISMATCH = (3020, "镜像哈希校验失败")
+IMAGE_STORE_ERROR = (3021, "镜像存储不可用")
 
 INSUFFICIENT_BALANCE = (5001, "余额不足")
 BILL_GENERATE_FAILED = (5002, "账单生成失败")

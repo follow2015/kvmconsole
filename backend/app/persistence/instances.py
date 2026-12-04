@@ -67,12 +67,28 @@ async def ensure_unfenced(session: AsyncSession, ids: tuple[UUID, ...]) -> None:
 
 
 class InstanceRepository:
+    async def fetch(self, session: AsyncSession, instance_id: UUID) -> Instance | None:
+        return await session.get(Instance, instance_id)
+
     async def create(
-        self, session: AsyncSession, actor: Actor, project_id: UUID, spec: dict
+        self,
+        session: AsyncSession,
+        actor: Actor,
+        project_id: UUID,
+        spec: dict,
+        instance_id: UUID | None = None,
+        lifecycle: str = "ACTIVE",
     ) -> UUID:
         authorize(session, actor)
-        instance_id = uuid4()
-        session.add(Instance(id=instance_id, tenant_id=actor.tenant_id, project_id=project_id))
+        instance_id = instance_id or uuid4()
+        session.add(
+            Instance(
+                id=instance_id,
+                tenant_id=actor.tenant_id,
+                project_id=project_id,
+                lifecycle=lifecycle,
+            )
+        )
         await session.flush()
         session.add_all(
             [

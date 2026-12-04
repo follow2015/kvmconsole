@@ -15,6 +15,7 @@ from app.domain.operations import (
     fingerprint,
 )
 from app.persistence.database import AsyncSession
+from app.persistence import lifecycle
 from app.persistence.instances import audit, authorize, ensure_unfenced, lock_instances
 from app.persistence.models import IdempotencyRequest, Operation, OperationFence
 
@@ -63,6 +64,7 @@ class OperationRepository:
             return request.response
         await lock_instances(session, actor.tenant_id, ids)
         await ensure_unfenced(session, ids)
+        await lifecycle.begin(session, actor.tenant_id, operation_type, ids)
         operation_id = uuid4()
         operation = Operation(
             id=operation_id,
@@ -99,6 +101,30 @@ class OperationRepository:
             text("SELECT pg_notify('kvm_operations', :tenant)"), {"tenant": str(actor.tenant_id)}
         )
         return response
+
+    async def replay(
+        self,
+        session: AsyncSession,
+        actor: Actor,
+        key: str,
+        operation_type: str,
+        resource_ids: tuple[UUID, ...],
+        payload: dict,
+    ) -> dict | None:
+        authorize(session, actor)
+        request_hash = fingerprint(
+            {
+                "type": operation_type,
+                "resources": [str(i) for i in sorted(set(resource_ids))],
+                "payload": payload,
+            }
+        )
+        request = await session.get(IdempotencyRequest, (actor.tenant_id, key))
+        if request is None:
+            return None
+        if request.request_hash != request_hash:
+            raise Conflict("idempotency key has a different request")
+        return request.response
 
     async def claim(
         self, session: AsyncSession, actor: Actor, owner: UUID, lease_seconds: int = 30
@@ -221,6 +247,7 @@ class OperationRepository:
         operation.error_class = error.value if error else None
         operation.lease_expires_at = None
         if state in TERMINAL:
+            await lifecycle.settle(session, actor.tenant_id, operation, state)
             await session.execute(
                 delete(OperationFence).where(OperationFence.operation_id == operation.id)
             )
@@ -270,6 +297,7 @@ class OperationRepository:
         if operation.state not in {"ACCEPTED", "RETRY_WAIT"}:
             raise Conflict("only unexecuted or proven no-effect operations can be cancelled")
         operation.state = "REVOKED"
+        await lifecycle.settle(session, actor.tenant_id, operation, "REVOKED")
         await session.execute(
             delete(OperationFence).where(OperationFence.operation_id == operation.id)
         )
@@ -322,7 +350,10 @@ class OperationRepository:
             state = "NEEDS_RECONCILE"
         operation.state = state
         operation.result = {"decision": decision, "evidence": evidence}
+        if state == "SUCCEEDED":
+            operation.error_class = None
         if state in TERMINAL:
+            await lifecycle.settle(session, actor.tenant_id, operation, state)
             await session.execute(
                 delete(OperationFence).where(OperationFence.operation_id == operation.id)
             )
@@ -335,3 +366,34 @@ class OperationRepository:
         )
         await session.flush()
         return state
+
+    async def pending_reconcile(
+        self, session: AsyncSession, actor: Actor, min_age_seconds: float = 0, limit: int = 100
+    ) -> list[dict]:
+        authorize(session, actor)
+        if min_age_seconds < 0 or not 1 <= limit <= 1000:
+            raise ValueError("bounded age and limit required")
+        age = func.extract("epoch", func.clock_timestamp() - Operation.state_changed_at)
+        rows = (
+            await session.execute(
+                select(Operation, age.label("age"))
+                .where(
+                    Operation.state.in_(("UNKNOWN", "NEEDS_RECONCILE")),
+                    age >= min_age_seconds,
+                )
+                .order_by(Operation.state_changed_at, Operation.id)
+                .limit(limit)
+            )
+        ).all()
+        return [
+            {
+                "operation_id": str(operation.id),
+                "type": operation.type,
+                "state": operation.state,
+                "attempt": operation.attempt,
+                "recovery_policy": operation.recovery_policy,
+                "age_seconds": float(seconds),
+                "result": operation.result,
+            }
+            for operation, seconds in rows
+        ]

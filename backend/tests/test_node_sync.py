@@ -199,7 +199,7 @@ async def test_system_role_is_confined(world):
         assert version == 1
     async with system.transaction("probe", uuid4()) as session:
         states = set((await session.scalars(text("SELECT DISTINCT state FROM t_operation"))).all())
-        assert states <= {"ACCEPTED", "RETRY_WAIT", "UNKNOWN", "RUNNING"}
+        assert states <= {"ACCEPTED", "RETRY_WAIT", "UNKNOWN", "RUNNING", "NEEDS_RECONCILE"}
 
 
 async def test_system_database_refuses_tenant_role():

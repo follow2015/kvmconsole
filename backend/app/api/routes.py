@@ -1,17 +1,28 @@
 """User auth lifecycle and read-only instance/operation endpoints."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Header, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, SecretStr
 
 from app.core.errors import BizError
 from app.domain.operations import Actor
 from app.persistence.queries import ResourceQueries
+from app.schemas.images import (
+    CreateImageRequest,
+    FetchImageRequest,
+    ImageResponse,
+    ImageSettings,
+    SourceHosts,
+    StoreRelocation,
+)
+from app.schemas.instances import AcceptedOperation, CreateInstanceRequest
 from app.security.tokens import unauthorized
 from app.services.auth import AuthService
+from app.services.images import ImageService
+from app.services.instances import InstanceService
 
 router = APIRouter(prefix="/api/v1")
 bearer = HTTPBearer(auto_error=False)
@@ -39,6 +50,7 @@ class InstanceResponse(BaseModel):
     project_id: UUID
     generation: int
     resource_version: int
+    lifecycle: str
     desired: dict
     observed_generation: int
     observed_state: str
@@ -65,6 +77,25 @@ def trace_id(request: Request) -> UUID:
     return request.state.identity_trace
 
 
+def instance_service(request: Request) -> InstanceService:
+    service = getattr(request.app.state, "instance_service", None)
+    if service is None:
+        raise BizError(9999, "实例服务未配置", http_status=503)
+    return service
+
+
+def image_service(request: Request) -> ImageService:
+    service = getattr(request.app.state, "image_service", None)
+    if service is None:
+        raise BizError(9999, "镜像服务未配置", http_status=503)
+    return service
+
+
+Images = Annotated[ImageService, Depends(image_service)]
+Sha256Header = Annotated[str | None, Header(alias="X-Content-SHA256", pattern=r"^[0-9a-f]{64}$")]
+IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=200)]
+
+
 async def current_identity(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     service: Annotated[AuthService, Depends(auth_service)],
@@ -73,6 +104,9 @@ async def current_identity(
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise unauthorized()
     return await service.authenticate(credentials.credentials, trace_id(request))
+
+
+Identity = Annotated[tuple[Actor, UUID], Depends(current_identity)]
 
 
 @router.post("/auth/login", tags=["身份"])
@@ -131,3 +165,113 @@ async def operation(
     return OperationResponse(
         **await ResourceQueries(service.database).operation(*identity, operation_id)
     )
+
+
+@router.post("/instances", tags=["实例"], status_code=202)
+async def create_instance(
+    body: CreateInstanceRequest,
+    key: IdempotencyKey,
+    identity: Annotated[tuple[Actor, UUID], Depends(current_identity)],
+    service: Annotated[InstanceService, Depends(instance_service)],
+) -> AcceptedOperation:
+    return AcceptedOperation(**await service.create(*identity, key, body.project_id, body.spec))
+
+
+@router.delete("/instances/{instance_id}", tags=["实例"], status_code=202)
+async def delete_instance(
+    instance_id: UUID,
+    key: IdempotencyKey,
+    identity: Annotated[tuple[Actor, UUID], Depends(current_identity)],
+    service: Annotated[InstanceService, Depends(instance_service)],
+) -> AcceptedOperation:
+    return AcceptedOperation(**await service.delete(*identity, key, instance_id))
+
+
+POWER_ACTIONS = {"start": "INSTANCE_START", "stop": "INSTANCE_STOP", "reboot": "INSTANCE_REBOOT"}
+
+
+@router.post("/instances/{instance_id}/{action}", tags=["实例"], status_code=202)
+async def power_instance(
+    instance_id: UUID,
+    action: Literal["start", "stop", "reboot"],
+    key: IdempotencyKey,
+    identity: Annotated[tuple[Actor, UUID], Depends(current_identity)],
+    service: Annotated[InstanceService, Depends(instance_service)],
+) -> AcceptedOperation:
+    return AcceptedOperation(
+        **await service.operate(*identity, key, instance_id, POWER_ACTIONS[action])
+    )
+
+
+@router.get("/images", tags=["镜像"])
+async def list_images(identity: Identity, service: Images) -> list[ImageResponse]:
+    return [ImageResponse(**row) for row in await service.list(*identity)]
+
+
+@router.get("/image-settings", tags=["镜像"])
+async def image_settings(identity: Identity, service: Images) -> ImageSettings:
+    return ImageSettings(**await service.settings(*identity))
+
+
+@router.put("/image-settings/sources", tags=["镜像"])
+async def set_image_sources(
+    body: SourceHosts, identity: Identity, service: Images
+) -> ImageSettings:
+    return ImageSettings(**await service.set_sources(*identity, body.hosts))
+
+
+@router.put("/image-settings/store", tags=["镜像"])
+async def relocate_image_store(
+    body: StoreRelocation, identity: Identity, service: Images
+) -> ImageSettings:
+    return ImageSettings(**await service.relocate(*identity, body.path, body.migrate))
+
+
+@router.post("/images", tags=["镜像"], status_code=201)
+async def create_image(
+    body: CreateImageRequest, identity: Identity, service: Images
+) -> ImageResponse:
+    return ImageResponse(**await service.create(*identity, body.name, body.description))
+
+
+@router.post("/images/fetch", tags=["镜像"], status_code=202)
+async def fetch_image(
+    body: FetchImageRequest, identity: Identity, service: Images
+) -> ImageResponse:
+    return ImageResponse(
+        **await service.fetch(*identity, body.name, body.description, body.url, body.sha256)
+    )
+
+
+@router.get("/images/{image_id}", tags=["镜像"])
+async def get_image(image_id: UUID, identity: Identity, service: Images) -> ImageResponse:
+    return ImageResponse(**await service.get(*identity, image_id))
+
+
+@router.put("/images/{image_id}/content", tags=["镜像"])
+async def upload_image(
+    image_id: UUID,
+    request: Request,
+    identity: Identity,
+    service: Images,
+    expected_sha256: Sha256Header = None,
+) -> ImageResponse:
+    return ImageResponse(
+        **await service.upload(*identity, image_id, request.stream(), expected_sha256)
+    )
+
+
+@router.post("/images/{image_id}/retry", tags=["镜像"], status_code=202)
+async def retry_image(image_id: UUID, identity: Identity, service: Images) -> ImageResponse:
+    return ImageResponse(**await service.retry(*identity, image_id))
+
+
+@router.post("/images/{image_id}/verify", tags=["镜像"])
+async def verify_image(image_id: UUID, identity: Identity, service: Images) -> ImageResponse:
+    return ImageResponse(**await service.verify(*identity, image_id))
+
+
+@router.delete("/images/{image_id}", tags=["镜像"], status_code=204)
+async def delete_image(image_id: UUID, identity: Identity, service: Images) -> Response:
+    await service.delete(*identity, image_id)
+    return Response(status_code=204)

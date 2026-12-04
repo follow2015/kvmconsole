@@ -10,6 +10,8 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import grpc
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -27,6 +29,7 @@ from app.persistence.models import (
     OperationFence,
 )
 from app.persistence.operations import OperationRepository
+from app.worker.faults import FaultPoints, SimulatedCrash
 
 logger = get_logger(__name__)
 
@@ -43,6 +46,19 @@ _REJECTED = {
     grpc.StatusCode.FAILED_PRECONDITION,
     grpc.StatusCode.UNIMPLEMENTED,
 }
+
+
+def _pair_matches(certificate_pem: bytes, private_key_pem: bytes) -> bool:
+    try:
+        certificate = x509.load_pem_x509_certificate(certificate_pem)
+        key = serialization.load_pem_private_key(private_key_pem, password=None)
+    except ValueError, TypeError:
+        return False
+    der = serialization.Encoding.DER
+    spki = serialization.PublicFormat.SubjectPublicKeyInfo
+    return certificate.public_key().public_bytes(der, spki) == key.public_key().public_bytes(
+        der, spki
+    )
 
 
 class LeaseLost(Exception):
@@ -99,6 +115,9 @@ class OperationWorker:
         cert_file: str | None = None,
         key_file: str | None = None,
         identity_check_interval: float = 30,
+        stuck_alert_seconds: float = 900,
+        stuck_alert_interval: float = 60,
+        faults: FaultPoints | None = None,
     ):
         if not 3 <= lease_seconds <= 3600 or not 0.05 <= wait_seconds <= 60:
             raise ValueError("bounded lease and wait required")
@@ -110,6 +129,8 @@ class OperationWorker:
             raise ValueError("cert_file and key_file must be supplied together")
         if not 1 <= identity_check_interval <= 3600:
             raise ValueError("bounded identity check interval required")
+        if stuck_alert_seconds < 0 or not 1 <= stuck_alert_interval <= 3600:
+            raise ValueError("bounded stuck-operation alert settings required")
         self.tenants, self.system, self.operations = tenants, system, operations
         self.directory, self.client = directory, client
         self.owner = owner or uuid4()
@@ -123,6 +144,9 @@ class OperationWorker:
         self.cert_file = Path(cert_file) if cert_file else None
         self.key_file = Path(key_file) if key_file else None
         self.identity_check_interval = identity_check_interval
+        self.stuck_alert_seconds = stuck_alert_seconds
+        self.stuck_alert_interval = stuck_alert_interval
+        self.faults = faults
         self._tenant_cursor = 0
         self._slots = asyncio.Semaphore(max_concurrency)
         self._tasks: set[asyncio.Task] = set()
@@ -197,8 +221,13 @@ class OperationWorker:
             wait_ms=int(self.wait_seconds * 1000),
         )
 
+    def _fault(self, name: str) -> None:
+        if self.faults is not None:
+            self.faults.hit(name)
+
     async def _finish(self, op: Claimed, result: dict, error: ErrorClass | None) -> str | None:
         try:
+            self._fault("finish_db_down")
             async with self.tenants.transaction(op.tenant_id) as session:
                 return await self.operations.finish(
                     session,
@@ -283,6 +312,7 @@ class OperationWorker:
         renewer = asyncio.create_task(self._renew(op, lost))
         try:
             try:
+                self._fault("after_claim")
                 target = await self._target(op.tenant_id, op.operation_id)
                 agent = await self.directory.resolve(target.node_id)
             except LookupError as exc:
@@ -291,6 +321,7 @@ class OperationWorker:
             except NodeUnavailable as exc:
                 await self._finish(op, {"error": str(exc)}, ErrorClass.TRANSIENT_NO_EFFECT)
                 return
+            self._fault("before_agent_call")
             driver = asyncio.create_task(self._drive(op, target, agent))
             watcher = asyncio.create_task(lost.wait())
             await asyncio.wait({driver, watcher}, return_when=asyncio.FIRST_COMPLETED)
@@ -302,6 +333,7 @@ class OperationWorker:
                 logger.warning("operation %s abandoned: lease lost", op.operation_id)
                 return
             result, error = driver.result()
+            self._fault("after_agent_reply")
             await self._finish(op, result, error)
         except SQLAlchemyError:
             logger.exception(
@@ -316,6 +348,8 @@ class OperationWorker:
         async def guarded() -> None:
             try:
                 await self._run(op)
+            except SimulatedCrash as crash:
+                logger.error("simulated worker crash at %s; lease left to expire", crash)
             finally:
                 self._slots.release()
 
@@ -425,6 +459,42 @@ class OperationWorker:
             return 0
         return 1
 
+    async def stuck_operations(self, min_age_seconds: float) -> list[tuple[UUID, UUID, float]]:
+        if min_age_seconds < 0:
+            raise ValueError("non-negative age required")
+        async with self.system.transaction(f"worker:{self.owner}", uuid4()) as session:
+            rows = await session.execute(
+                text(
+                    "SELECT tenant_id, id, extract(epoch FROM clock_timestamp() - state_changed_at)"
+                    " AS age FROM t_operation WHERE state = 'NEEDS_RECONCILE'"
+                    " AND clock_timestamp() - state_changed_at >= make_interval(secs => :age)"
+                    " ORDER BY state_changed_at, id LIMIT 200"
+                ),
+                {"age": min_age_seconds},
+            )
+            return [(row.tenant_id, row.id, float(row.age)) for row in rows]
+
+    async def alert_stuck(self) -> int:
+        stuck = await self.stuck_operations(self.stuck_alert_seconds)
+        for tenant_id, operation_id, age in stuck:
+            logger.error(
+                "operation %s of tenant %s needs manual reconciliation for %.0fs",
+                operation_id,
+                tenant_id,
+                age,
+            )
+        return len(stuck)
+
+    async def _alert_loop(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                await self.alert_stuck()
+            except SQLAlchemyError, OSError:
+                logger.warning("stuck-operation check failed; retrying")
+            with suppress(TimeoutError):
+                async with asyncio.timeout(self.stuck_alert_interval):
+                    await stop.wait()
+
     async def cycle(self) -> None:
         await self.expire()
         await self.reconcile()
@@ -460,9 +530,7 @@ class OperationWorker:
         fingerprint = b""
 
         def _fingerprint() -> bytes:
-            cert = cert_file.read_bytes()
-            key = key_file.read_bytes()
-            return hashlib.sha256(cert + b"\0" + key).digest()
+            return hashlib.sha256(cert_file.read_bytes() + b"\0" + key_file.read_bytes()).digest()
 
         try:
             fingerprint = await asyncio.to_thread(_fingerprint)
@@ -482,6 +550,9 @@ class OperationWorker:
                 try:
                     cert = await asyncio.to_thread(cert_file.read_bytes)
                     key = await asyncio.to_thread(key_file.read_bytes)
+                    if not _pair_matches(cert, key):
+                        logger.warning("rotated control certificate and key do not match yet")
+                        continue
                     self.client.replace_identity(cert, key)
                 except OSError, ValueError:
                     logger.warning("failed to install rotated control certificate")
@@ -493,12 +564,14 @@ class OperationWorker:
         main = asyncio.create_task(self._dispatch_loop(stop))
         sweeper = asyncio.create_task(self._reconcile_loop(stop))
         watcher = asyncio.create_task(self._identity_watch(stop))
+        alerter = asyncio.create_task(self._alert_loop(stop))
+        tasks = (main, sweeper, watcher, alerter)
         try:
-            await asyncio.gather(main, sweeper, watcher)
+            await asyncio.gather(*tasks)
         finally:
-            for task in (main, sweeper, watcher):
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(main, sweeper, watcher, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
         await self.drain()
 
     async def drain(self) -> None:

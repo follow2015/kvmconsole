@@ -9,6 +9,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     t_user_account, t_project_membership, t_user_session, t_instance_placement
 TO :"app";
 GRANT SELECT ON t_region, t_site, t_node TO :"app";
+GRANT SELECT, INSERT, UPDATE ON t_node_allocation TO :"app";
+GRANT SELECT, INSERT, UPDATE, DELETE ON t_image, t_system_setting TO :"app";
 
 GRANT SELECT, UPDATE ON t_node TO :"identity";
 GRANT SELECT, INSERT, UPDATE ON t_node_enrollment, t_node_certificate TO :"identity";
@@ -17,4 +19,6 @@ GRANT SELECT, INSERT ON t_system_audit_event, t_node_identity_event TO :"identit
 GRANT kvm_system TO :"system";
 GRANT SELECT ON t_instance, t_instance_spec, t_instance_placement, t_instance_status, t_operation,
     t_node, t_node_certificate TO kvm_system;
+GRANT SELECT, UPDATE ON t_image TO kvm_system;
+GRANT SELECT ON t_system_setting TO kvm_system;
 GRANT UPDATE (observed_generation, observed_state, conditions) ON t_instance_status TO kvm_system;

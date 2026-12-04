@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
+    CHAR,
     ForeignKeyConstraint,
     Index,
     CheckConstraint,
@@ -12,6 +13,7 @@ from sqlalchemy import (
     ForeignKey,
     MetaData,
     String,
+    Text,
     UniqueConstraint,
     func,
 )
@@ -105,6 +107,9 @@ class Instance(Identity, Base):
         UniqueConstraint("tenant_id", "id"),
         CheckConstraint("runtime_type = 'KVM'", name="runtime"),
         CheckConstraint("generation > 0 AND resource_version > 0", name="versions"),
+        CheckConstraint(
+            "lifecycle IN ('PENDING', 'ACTIVE', 'DELETING', 'DELETED')", name="lifecycle"
+        ),
     )
     tenant_id: Mapped[UUID] = mapped_column(ForeignKey("t_tenant.id"), index=True)
     project_id: Mapped[UUID]
@@ -113,6 +118,7 @@ class Instance(Identity, Base):
     provider: Mapped[str] = mapped_column(String(64), server_default="kvm")
     generation: Mapped[int] = mapped_column(BigInteger, server_default="1")
     resource_version: Mapped[int] = mapped_column(BigInteger, server_default="1")
+    lifecycle: Mapped[str] = mapped_column(String(16), server_default="ACTIVE")
 
 
 class InstanceSpec(Base):
@@ -190,6 +196,9 @@ class Operation(Identity, Base):
     next_attempt_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+    state_changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
 
 
 class OperationFence(Base):
@@ -240,6 +249,7 @@ class UserAccount(Identity, Base):
     username: Mapped[str] = mapped_column(String(200))
     password_hash: Mapped[str] = mapped_column(String(512))
     active: Mapped[bool] = mapped_column(server_default="true")
+    platform_admin: Mapped[bool] = mapped_column(server_default="false")
 
 
 class ProjectMembership(Base):
@@ -325,3 +335,59 @@ class InstancePlacement(Base):
     tenant_id: Mapped[UUID] = mapped_column(index=True)
     node_id: Mapped[UUID] = mapped_column(ForeignKey("t_node.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    reserved: Mapped[dict] = mapped_column(JSONB, server_default="{}")
+
+
+class NodeAllocation(Base):
+
+    __tablename__ = "t_node_allocation"
+    __table_args__ = (
+        CheckConstraint(
+            "vcpu_used >= 0 AND memory_mb_used >= 0 AND disk_gb_used >= 0", name="nonnegative"
+        ),
+    )
+    node_id: Mapped[UUID] = mapped_column(ForeignKey("t_node.id"), primary_key=True)
+    vcpu_used: Mapped[int] = mapped_column(server_default="0")
+    memory_mb_used: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    disk_gb_used: Mapped[int] = mapped_column(BigInteger, server_default="0")
+
+
+class Image(Base):
+
+    __tablename__ = "t_image"
+    __table_args__ = (
+        UniqueConstraint("name"),
+        CheckConstraint(
+            "status IN ('UPLOADING', 'FETCHING', 'READY', 'FAILED', 'CORRUPT')", name="status"
+        ),
+        CheckConstraint(
+            "hash_source IS NULL OR hash_source IN ('EXPECTED', 'COMPUTED')", name="hash_source"
+        ),
+        CheckConstraint(
+            "status NOT IN ('READY', 'CORRUPT') OR (sha256 IS NOT NULL AND size_bytes IS NOT NULL)",
+            name="ready_has_hash",
+        ),
+        Index("ix_t_image_fetch", "status", "lease_expires_at"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    name: Mapped[str] = mapped_column(String(128))
+    description: Mapped[str] = mapped_column(String(500), server_default="")
+    status: Mapped[str] = mapped_column(String(16))
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    sha256: Mapped[str | None] = mapped_column(CHAR(64))
+    hash_source: Mapped[str | None] = mapped_column(String(16))
+    source_url: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(String(500))
+    progress_bytes: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[UUID | None] = mapped_column()
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    last_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SystemSetting(Base):
+    __tablename__ = "t_system_setting"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSONB)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

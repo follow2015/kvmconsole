@@ -13,6 +13,7 @@ from app.security.node_certificates import control_uri
 
 CONTROL = control_uri("worker").encode()
 TARGET_POWER = {"INSTANCE_START": "running", "INSTANCE_STOP": "stopped"}
+IDEMPOTENT = {*TARGET_POWER, "INSTANCE_CREATE", "INSTANCE_DELETE"}
 
 
 class AgentError(Exception):
@@ -24,6 +25,7 @@ class AgentError(Exception):
 class Hypervisor:
     def __init__(self):
         self.power: dict[str, str] = {}
+        self.provisioned: set[str] = set()
         self.calls: list[tuple[str, str]] = []
 
 
@@ -61,9 +63,16 @@ class ReferenceAgent(rpc.AgentCommandServicer):
             if behavior:
                 await behavior(request, self.hypervisor)
             self.hypervisor.calls.append((request.operation_type, request.instance_id))
-            target = TARGET_POWER.get(request.operation_type, "running")
-            self.hypervisor.power[request.instance_id] = target
-            record.update(state="SUCCEEDED", result={"power": target})
+            if request.operation_type == "INSTANCE_DELETE":
+                self.hypervisor.provisioned.discard(request.instance_id)
+                self.hypervisor.power.pop(request.instance_id, None)
+                record.update(state="SUCCEEDED", result={"deleted": True})
+            else:
+                if request.operation_type == "INSTANCE_CREATE":
+                    self.hypervisor.provisioned.add(request.instance_id)
+                target = TARGET_POWER.get(request.operation_type, "running")
+                self.hypervisor.power[request.instance_id] = target
+                record.update(state="SUCCEEDED", result={"power": target})
         except AgentError as exc:
             record.update(state="FAILED", error_class=exc.error_class, message=str(exc))
         except asyncio.CancelledError:
@@ -101,7 +110,7 @@ class ReferenceAgent(rpc.AgentCommandServicer):
                     record["state"] == "FAILED"
                     and record.get("error_class") == pb.ERROR_CLASS_TRANSIENT_NO_EFFECT
                 )
-                or (record["state"] == "INTERRUPTED" and request.operation_type in TARGET_POWER)
+                or (record["state"] == "INTERRUPTED" and request.operation_type in IDEMPOTENT)
             )
             if rerun:
                 record = None
@@ -137,9 +146,24 @@ class ReferenceAgent(rpc.AgentCommandServicer):
             return pb.ProbeReply(
                 verdict=pb.VERDICT_NO_EFFECT_STOPPED, evidence="journal: no effect"
             )
-        target = TARGET_POWER.get(record["type"])
+        kind = record["type"]
+        if kind == "INSTANCE_CREATE" and record["instance"] in self.hypervisor.provisioned:
+            return pb.ProbeReply(verdict=pb.VERDICT_ACHIEVED, evidence="hypervisor: provisioned")
+        if kind == "INSTANCE_DELETE" and record["instance"] not in self.hypervisor.provisioned:
+            return pb.ProbeReply(verdict=pb.VERDICT_ACHIEVED, evidence="hypervisor: absent")
+        if state == "INTERRUPTED" and kind in {"INSTANCE_CREATE", "INSTANCE_DELETE"}:
+            return pb.ProbeReply(
+                verdict=pb.VERDICT_NO_EFFECT_STOPPED,
+                evidence="interrupted; provisioning is idempotent by resource_ref",
+            )
+        target = TARGET_POWER.get(kind)
         if target and self.hypervisor.power.get(record["instance"]) == target:
             return pb.ProbeReply(verdict=pb.VERDICT_ACHIEVED, evidence=f"hypervisor power={target}")
+        if target and state == "INTERRUPTED":
+            return pb.ProbeReply(
+                verdict=pb.VERDICT_NO_EFFECT_STOPPED,
+                evidence=f"interrupted; hypervisor power is not {target}; replay is idempotent",
+            )
         return pb.ProbeReply(verdict=pb.VERDICT_INDETERMINATE, evidence=f"journal state {state}")
 
     async def cancel(self) -> None:

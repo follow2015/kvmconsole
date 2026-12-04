@@ -40,7 +40,7 @@ migrate:
 seed:
 	$(PYTHON) -m scripts.seed_foundation
 check-db:
-	KVM_REQUIRE_DB_TESTS=1 $(PYTHON) -m pytest tests/test_database.py tests/test_operations.py tests/test_auth.py tests/test_node_identity.py tests/test_report_listener.py tests/test_enrollment_listener.py tests/test_node_sync.py tests/test_worker_e2e.py tests/test_go_agent_wire.py tests/test_go_agent_real_domain.py -q
+	KVM_REQUIRE_DB_TESTS=1 $(PYTHON) -m pytest tests/test_database.py tests/test_operations.py tests/test_auth.py tests/test_node_identity.py tests/test_report_listener.py tests/test_enrollment_listener.py tests/test_node_sync.py tests/test_worker_e2e.py tests/test_reconcile_tool.py tests/test_worker_faults.py tests/test_instance_lifecycle.py tests/test_images.py tests/test_go_agent_wire.py tests/test_go_agent_real_domain.py -q
 
 gen-proto:
 	scripts/gen_proto.sh

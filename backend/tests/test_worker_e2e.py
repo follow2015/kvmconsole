@@ -105,6 +105,13 @@ async def world(tmp_path):
     await host.start()
     async with await psycopg.AsyncConnection.connect(raw_url()) as conn:
         await conn.execute(
+            "DELETE FROM t_operation_fence WHERE operation_id IN "
+            "(SELECT id FROM t_operation WHERE state NOT IN ('SUCCEEDED','FAILED','REVOKED'))"
+        )
+        await conn.execute(
+            "DELETE FROM t_operation WHERE state NOT IN ('SUCCEEDED','FAILED','REVOKED')"
+        )
+        await conn.execute(
             "INSERT INTO t_region(id,code,name) VALUES (%s,%s,'e2e')", (region, str(region))
         )
         await conn.execute(
