@@ -11,6 +11,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "sync_to_deploy.py"
 
+pytestmark = pytest.mark.skipif(
+    not SCRIPT.is_file(),
+    reason="发布脚本不在公开快照中",
+)
+
 
 def _load():
     spec = importlib.util.spec_from_file_location("sync_to_deploy", SCRIPT)
@@ -51,6 +56,26 @@ def test_go_agent_source_is_in_snapshot_without_markdown() -> None:
     assert "agent/go.mod" in picked
     assert "agent/go.sum" in picked
     assert "agent/README.md" not in picked
+
+
+def test_public_ci_is_a_real_github_actions_workflow() -> None:
+    mod = _load()
+    assert mod.GENERATED["publish/ci.yml"] == ".github/workflows/ci.yml"
+    assert ".gitea/workflows/ci.yml" not in mod.GENERATED.values()
+    assert mod._is_public_path(".github/workflows/ci.yml")
+
+
+def test_public_ci_builds_go_without_db_coverage_gate() -> None:
+    text = (ROOT / "publish" / "ci.yml").read_text(encoding="utf-8")
+    assert "actions/setup-go@v5" in text
+    assert "go-version: '1.27.4'" in text
+    assert "libvirt-dev" in text
+    assert "go mod verify" in text
+    assert "go test -race -count=1 ./..." in text
+    assert "run: make check-all" not in text
+    assert (
+        "run: make test check-contract check-docs check-secrets lint check-fmt check-types" in text
+    )
 
 
 def test_proto_and_shell_scripts_are_in_snapshot() -> None:

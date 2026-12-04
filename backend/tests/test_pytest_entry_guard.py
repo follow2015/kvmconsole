@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.release_assets import dev_only_tree
+
 pytestmark = pytest.mark.smoke
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,6 +78,7 @@ def test_makefile_exports_the_sentinel():
     )
 
 
+@pytest.mark.skipif(not dev_only_tree(), reason="Gitea pre-commit hook 不在公开快照中")
 def test_hook_declares_entry():
     hook = (ROOT.parent / ".gitea" / "hooks" / "pre-commit").read_text(encoding="utf-8")
     assert "make check-all" in hook, (

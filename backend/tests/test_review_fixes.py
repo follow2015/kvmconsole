@@ -1,10 +1,15 @@
 from pathlib import Path
 
+import pytest
+
+from tests.release_assets import dev_ci_workflow
+
 
 def _root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.skipif(not dev_ci_workflow(), reason="自建 Gitea CI 工作流不在公开快照中")
 def test_ci_bootstrap_is_repeatable_and_privileged_enough() -> None:
     workflow = (_root() / ".gitea" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 

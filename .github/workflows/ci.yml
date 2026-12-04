@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  KVM_TEST_ENTRY: ci
+  KVM_GATE_SCOPE: full
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: agent/go.sum
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: 安装 libvirt 开发库
+        run: sudo apt-get update && sudo apt-get install -y libvirt-dev pkg-config
+
+      # Go Agent 是发布树的一部分：锁定 go.mod 要求的版本和原生头文件，
+      # 避免编译结果依赖 Runner 预装环境。
+      - name: Go Agent 构建门禁
+        working-directory: agent
+        run: |
+          go mod verify
+          go build ./...
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: 安装 Python 依赖
+        working-directory: backend
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements-dev.txt
+          .venv/bin/python -m pip install --no-deps -e .
+
+      # 公开仓没有测试节点：DB 用例保持 skip；覆盖率门槛依赖真机 DB 数据，
+      # 在这里明确不跑 check-coverage，不把 skip 伪装成通过。
+      - name: 本机 Python 门禁
+        working-directory: backend
+        run: make test check-contract check-docs check-secrets lint check-fmt check-types

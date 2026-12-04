@@ -11,11 +11,16 @@ import pytest
 from app.agent import agent_pb2 as pb
 from app.domain.catalog import CONTRACTS, build_registry
 from app.domain.operations import RecoveryPolicy
+from tests.release_assets import dev_only_tree
 
 pytestmark = pytest.mark.smoke
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.skipif(
+    not dev_only_tree(),
+    reason="发布树剥离了生成物注释，重生成逐字节比对只适用于开发仓",
+)
 def test_generated_stubs_are_current(tmp_path):
     env = {**os.environ, "OUT": str(tmp_path), "PYTHON": sys.executable}
     script = ROOT / "scripts" / "gen_proto.sh"
