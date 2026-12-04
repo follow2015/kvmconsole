@@ -17,14 +17,16 @@ jobs:
   backend:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # 这些大版本原生声明 runs.using: node24（GitHub Actions 目前最高只支持
+      # node24 runner，node26 尚不存在），避免被强制升级的 deprecation 告警。
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.27.4'
           cache-dependency-path: agent/go.sum
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
 

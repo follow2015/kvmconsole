@@ -67,7 +67,9 @@ def test_public_ci_is_a_real_github_actions_workflow() -> None:
 
 def test_public_ci_builds_go_without_db_coverage_gate() -> None:
     text = (ROOT / "publish" / "ci.yml").read_text(encoding="utf-8")
-    assert "actions/setup-go@v5" in text
+    assert "actions/setup-go@v7" in text
+    assert "actions/checkout@v7" in text
+    assert "actions/setup-python@v7" in text
     assert "go-version: '1.27.4'" in text
     assert "libvirt-dev" in text
     assert "go mod verify" in text
