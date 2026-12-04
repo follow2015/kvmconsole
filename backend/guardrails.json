@@ -25,6 +25,7 @@
     "test_instance_lifecycle.py",
     "test_images.py",
     "test_image_sync.py",
+    "test_image_gating.py",
     "test_release_markdown_policy.py",
     "test_go_agent_wire.py",
     "test_ci_workflow.py",

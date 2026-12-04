@@ -205,3 +205,26 @@ def test_alembic_revision_chain_sane() -> None:
     assert revisions, "未发现任何迁移（覆盖面失效）"
     heads = revisions - downs
     assert len(heads) == 1, f"迁移链应只有一个 head，实际为：{sorted(heads)}"
+
+
+def test_biz_error_codes_unique() -> None:
+    seen: dict[int, str] = {}
+    total = 0
+    tree = _py_tree("app/core/errors.py")
+    for node in tree.body:
+        if (
+            not isinstance(node, ast.Assign)
+            or len(node.targets) != 1
+            or not isinstance(node.targets[0], ast.Name)
+            or not isinstance(node.value, ast.Tuple)
+            or not node.value.elts
+        ):
+            continue
+        code = node.value.elts[0]
+        if not isinstance(code, ast.Constant) or not isinstance(code.value, int):
+            continue
+        name = node.targets[0].id
+        total += 1
+        assert code.value not in seen, f"错误码 {code.value} 重复：{seen[code.value]} vs {name}"
+        seen[code.value] = name
+    assert total >= 30, f"只扫描到 {total} 个错误码（覆盖面失效）"

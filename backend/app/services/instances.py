@@ -5,6 +5,8 @@ from uuid import UUID, uuid5
 from app.core.errors import (
     CONFIG_LOCK_CONFLICT,
     IDEMPOTENCY_CONFLICT,
+    IMAGE_NOT_SYNCED,
+    IMAGE_NOT_USABLE,
     INSTANCE_NOT_FOUND,
     INVALID_STATE,
     NO_NODE_AVAILABLE,
@@ -20,11 +22,22 @@ from app.persistence.operations import OperationRepository
 from app.schemas.instances import InstanceSpecIn
 from app.security.tokens import unauthorized
 
+
+def _problem(error: tuple[int, str], detail: str, status: int) -> BizError:
+    return BizError(error[0], f"{error[1]}：{detail}", http_status=status)
+
+
 NAMESPACE = UUID("6f0f1c0e-5a2e-4f4e-9d0a-0c1a6e7b2a11")
 
 
 class InstanceService:
-    def __init__(self, database: TenantDatabase, registry: OperationRegistry):
+    def __init__(
+        self,
+        database: TenantDatabase,
+        registry: OperationRegistry,
+        require_registered_image: bool = False,
+    ):
+        self.require_registered_image = require_registered_image
         self.database = database
         self.identity = IdentityRepository()
         self.instances = InstanceRepository()
@@ -74,8 +87,17 @@ class InstanceService:
                 )
                 try:
                     await lifecycle.reserve(
-                        session, actor.tenant_id, instance_id, lifecycle.demand(payload["spec"])
+                        session,
+                        actor.tenant_id,
+                        instance_id,
+                        lifecycle.demand(payload["spec"]),
+                        image=spec.image,
+                        require_registered=self.require_registered_image,
                     )
+                except lifecycle.ImageNotUsable as exc:
+                    raise _problem(IMAGE_NOT_USABLE, str(exc), 409) from exc
+                except lifecycle.ImageNotSynced as exc:
+                    raise _problem(IMAGE_NOT_SYNCED, str(exc), 409) from exc
                 except LookupError as exc:
                     raise BizError(*NO_NODE_AVAILABLE, http_status=409) from exc
                 response = await self.operations.submit(

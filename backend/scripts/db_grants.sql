@@ -9,7 +9,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     t_user_account, t_project_membership, t_user_session, t_instance_placement
 TO :"app";
 GRANT SELECT ON t_region, t_site, t_node TO :"app";
-GRANT SELECT, INSERT, UPDATE ON t_node_allocation TO :"app";
+GRANT SELECT, INSERT, UPDATE ON t_node_allocation, t_image_use TO :"app";
 GRANT SELECT, INSERT, UPDATE, DELETE ON t_image, t_system_setting, t_image_replica TO :"app";
 GRANT UPDATE (image_pool) ON t_node TO :"app";
 

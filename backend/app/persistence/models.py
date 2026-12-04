@@ -387,6 +387,14 @@ class Image(Base):
     last_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class ImageUse(Base):
+
+    __tablename__ = "t_image_use"
+    __table_args__ = (CheckConstraint("use_count >= 0", name="nonnegative"),)
+    image_name: Mapped[str] = mapped_column(String(200), primary_key=True)
+    use_count: Mapped[int] = mapped_column(server_default="0")
+
+
 class SystemSetting(Base):
     __tablename__ = "t_system_setting"
     key: Mapped[str] = mapped_column(String(64), primary_key=True)

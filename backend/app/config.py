@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     database_url: SecretStr | None = None
     jwt_signing_key: SecretStr | None = None
     image_store_dir: str = "/var/lib/kvmconsole/images"
+    image_require_registered: bool = False
     image_max_bytes: int = 200 * 1024**3
     aria2c_path: str = "aria2c"
     image_public_base_url: str | None = None

@@ -116,6 +116,8 @@ class InstanceRepository:
         record = await session.get(InstanceSpec, instance_id)
         if record is None:
             raise LookupError("instance spec missing")
+        if record.payload.get("image") != spec.get("image"):
+            raise Conflict("image is immutable")
         instance.resource_version += 1
         instance.generation += 1
         record.generation = instance.generation

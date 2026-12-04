@@ -36,7 +36,11 @@ async def lifespan(app: FastAPI):
         codec = TokenCodec(settings.jwt_signing_key)
         database = TenantDatabase(settings.database_url.get_secret_value())
         app.state.auth_service = AuthService(database, codec)
-        app.state.instance_service = InstanceService(database, build_registry())
+        app.state.instance_service = InstanceService(
+            database,
+            build_registry(),
+            require_registered_image=settings.image_require_registered,
+        )
         app.state.image_service = ImageService(
             database,
             default_store_dir=settings.image_store_dir,

@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import UUID
 
 from app.core.errors import (
+    IMAGE_IN_USE,
     IMAGE_HASH_MISMATCH,
     IMAGE_INVALID,
     IMAGE_NAME_CONFLICT,
@@ -27,6 +28,7 @@ from app.images.store import (
     TooLarge,
     hash_file,
 )
+from app.persistence import lifecycle
 from app.persistence.database import TenantDatabase
 from app.persistence.identity import IdentityRepository
 from app.persistence.image_replicas import ReplicaRepository, pool_key
@@ -247,6 +249,9 @@ class ImageService:
         async with self.database.transaction(actor.tenant_id) as session:
             await self._admin(session, actor, session_id)
             image = await self._load(session, image_id, lock=True)
+            use = await lifecycle.lock_use(session, image.name)
+            if use.use_count > 0:
+                raise _problem(IMAGE_IN_USE, f"{use.use_count} instance(s) still use it", 409)
             if await self.replicas.has_any(session, image_id):
                 raise _problem(INVALID_STATE, "remove the image from every pool first", 409)
             root = await self._root(session)

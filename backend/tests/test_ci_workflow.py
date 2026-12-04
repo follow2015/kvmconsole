@@ -47,7 +47,7 @@ def test_ci_workflow_grants_image_tables_and_pool_column() -> None:
     )
     normalized = " ".join(grant_lines.split())
 
-    assert "GRANT SELECT,INSERT,UPDATE ON t_node_allocation TO kvm_ci_app" in normalized
+    assert "GRANT SELECT,INSERT,UPDATE ON t_node_allocation,t_image_use TO kvm_ci_app" in normalized
     assert (
         "GRANT SELECT,INSERT,UPDATE,DELETE ON t_image,t_system_setting,t_image_replica "
         "TO kvm_ci_app" in normalized
