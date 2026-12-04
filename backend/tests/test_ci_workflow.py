@@ -75,3 +75,15 @@ def test_ci_workflow_downloads_go_directly_with_retry_and_checksum() -> None:
     assert "go1.27.4.linux-amd64.tar.gz -o /tmp/go1.27.4.linux-amd64.tar.gz" in text
     assert "sha256sum --check" in text
     assert "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840" in text
+
+
+@pytest.mark.skipif(
+    not dev_ci_workflow(),
+    reason="自建 Gitea CI 工作流不在公开发布快照中（公开仓用 publish/ci.yml）",
+)
+def test_ci_workflow_drops_database_outside_transaction_block() -> None:
+    workflow = Path(__file__).resolve().parents[2] / ".gitea" / "workflows" / "ci.yml"
+    text = workflow.read_text(encoding="utf-8")
+
+    assert 'psql -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS kvm_ci WITH (FORCE)"' in text
+    assert "DROP DATABASE IF EXISTS kvm_ci WITH (FORCE);" not in text
