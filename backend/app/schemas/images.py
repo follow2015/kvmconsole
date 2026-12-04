@@ -32,9 +32,20 @@ class ImageResponse(BaseModel):
     source_url: str | None
     error: str | None
     progress_bytes: int
+    use_count: int = 0
     created_at: datetime
     updated_at: datetime
     last_verified_at: datetime | None
+
+
+class UploadOffset(BaseModel):
+    offset: int
+
+
+class UploadChunkResult(BaseModel):
+    offset: int
+    complete: bool
+    image: ImageResponse
 
 
 class ImageSettings(BaseModel):

@@ -484,3 +484,84 @@ def test_check_redirects_fails_closed_on_redirect_without_location(source):
             check_redirects(f"http://127.0.0.1:{server.server_address[1]}/x", ["127.0.0.1"])
     finally:
         server.shutdown()
+
+
+async def one(data: bytes):
+    yield data
+
+
+async def chunk(w, image_id, offset, data, complete=False, expected=None):
+    return await w.images.upload_chunk(*args(w), image_id, offset, one(data), complete, expected)
+
+
+async def test_chunked_upload_resumes_and_publishes_verified_image(world, tmp_path):  # noqa: F811
+    await admin_world(world, tmp_path)
+    image = await world.images.create(*args(world), "chunked", "")
+    parts = [QCOW2[:1500], QCOW2[1500:3000], QCOW2[3000:]]
+    first = await chunk(world, image["id"], 0, parts[0])
+    assert (first["offset"], first["complete"], first["image"]["status"]) == (
+        1500,
+        False,
+        "UPLOADING",
+    )
+    assert await world.images.upload_offset(*args(world), image["id"]) == 1500
+    with pytest.raises(BizError) as caught:
+        await chunk(world, image["id"], 0, parts[0])
+    assert caught.value.http_status == 409
+    assert "1500" in caught.value.message
+    await chunk(world, image["id"], 1500, parts[1])
+    done = await chunk(world, image["id"], 3000, parts[2], True, hashlib.sha256(QCOW2).hexdigest())
+    assert done["complete"] is True
+    assert done["image"]["status"] == "READY"
+    assert done["image"]["sha256"] == hashlib.sha256(QCOW2).hexdigest()
+    assert done["image"]["hash_source"] == "EXPECTED"
+    assert (world.store / f"{image['id']}.qcow2").read_bytes() == QCOW2
+    assert list((world.store / ".incoming").iterdir()) == []
+
+
+async def test_chunked_upload_rejects_bad_content_and_resets(world, tmp_path):  # noqa: F811
+    await admin_world(world, tmp_path)
+    image = await world.images.create(*args(world), "chunk-bad", "")
+    await chunk(world, image["id"], 0, QCOW2[:100])
+    with pytest.raises(BizError) as caught:
+        await chunk(world, image["id"], 100, QCOW2[100:], True, "0" * 64)
+    assert caught.value.http_status == 422
+    assert await world.images.upload_offset(*args(world), image["id"]) == 0
+    assert not (world.store / f"{image['id']}.qcow2").exists()
+    plain = await world.images.create(*args(world), "chunk-plain", "")
+    with pytest.raises(BizError) as caught:
+        await chunk(world, plain["id"], 0, b"not a qcow2 file", True)
+    assert caught.value.http_status == 422
+    assert await world.images.upload_offset(*args(world), plain["id"]) == 0
+
+
+async def test_chunked_upload_enforces_the_size_limit_per_upload(world, tmp_path):  # noqa: F811
+    await admin_world(world, tmp_path, max_bytes=2000)
+    image = await world.images.create(*args(world), "chunk-big", "")
+    await chunk(world, image["id"], 0, QCOW2[:1500])
+    with pytest.raises(BizError) as caught:
+        await chunk(world, image["id"], 1500, QCOW2[1500:2500])
+    assert caught.value.http_status == 413
+    assert await world.images.upload_offset(*args(world), image["id"]) == 1500
+
+
+async def test_chunked_upload_needs_a_platform_admin_and_an_open_image(world, tmp_path):  # noqa: F811
+    await admin_world(world, tmp_path, admin=False)
+    with pytest.raises(BizError) as caught:
+        await world.images.upload_offset(*args(world), uuid4())
+    assert caught.value.http_status in {403, 404}
+
+
+async def test_image_view_reports_use_count(world, tmp_path):  # noqa: F811
+    await admin_world(world, tmp_path)
+    image, done = await upload(world)
+    assert done["use_count"] == 0
+    with psycopg.connect(raw_url()) as conn:
+        conn.execute("INSERT INTO t_image_use(image_name, use_count) VALUES ('debian-12', 3)")
+        conn.commit()
+    assert (await world.images.get(*args(world), image["id"]))["use_count"] == 3
+    listed = await world.images.list(*args(world))
+    assert [row["use_count"] for row in listed if row["name"] == "debian-12"] == [3]
+    with psycopg.connect(raw_url()) as conn:
+        conn.execute("DELETE FROM t_image_use")
+        conn.commit()

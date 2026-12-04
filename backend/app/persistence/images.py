@@ -7,7 +7,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.domain.operations import Conflict
 from app.persistence.database import AsyncSession
-from app.persistence.models import Image, SystemSetting, UserAccount
+from app.persistence.models import ImageUse, Image, SystemSetting, UserAccount
 
 STORE_KEY = "image_store_dir"
 SOURCES_KEY = "image_source_hosts"
@@ -64,6 +64,14 @@ class ImageRepository:
 
     async def list(self, session: AsyncSession) -> list[Image]:
         return list((await session.scalars(select(Image).order_by(Image.name))).all())
+
+    async def usage(self, session: AsyncSession, names: list[str]) -> dict[str, int]:
+        if not names:
+            return {}
+        rows = await session.execute(
+            select(ImageUse.image_name, ImageUse.use_count).where(ImageUse.image_name.in_(names))
+        )
+        return dict(rows.all())
 
     async def finalize(
         self, session: AsyncSession, image: Image, size: int, sha256: str, hash_source: str

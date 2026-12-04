@@ -24,8 +24,10 @@ from app.images.fetcher import check_source
 from app.images.store import (
     ImageStore,
     InvalidImage,
+    OffsetMismatch,
     StoreError,
     TooLarge,
+    UploadBusy,
     hash_file,
 )
 from app.persistence import lifecycle
@@ -84,24 +86,27 @@ class ImageService:
         return list((await self.images.setting(session, SOURCES_KEY) or {}).get("hosts", []))
 
     @staticmethod
-    def _view(image: Image) -> dict:
+    def _view(image: Image, use_count: int = 0) -> dict:
         return {
-            column: getattr(image, column)
-            for column in (
-                "id",
-                "name",
-                "description",
-                "status",
-                "size_bytes",
-                "sha256",
-                "hash_source",
-                "source_url",
-                "error",
-                "progress_bytes",
-                "created_at",
-                "updated_at",
-                "last_verified_at",
-            )
+            "use_count": use_count,
+            **{
+                column: getattr(image, column)
+                for column in (
+                    "id",
+                    "name",
+                    "description",
+                    "status",
+                    "size_bytes",
+                    "sha256",
+                    "hash_source",
+                    "source_url",
+                    "error",
+                    "progress_bytes",
+                    "created_at",
+                    "updated_at",
+                    "last_verified_at",
+                )
+            },
         }
 
     async def _load(self, session, image_id: UUID, *, lock: bool = False) -> Image:
@@ -113,12 +118,16 @@ class ImageService:
     async def list(self, actor: Actor, session_id: UUID) -> list[dict]:
         async with self.database.transaction(actor.tenant_id) as session:
             await self._session_user(session, actor, session_id)
-            return [self._view(image) for image in await self.images.list(session)]
+            listed = await self.images.list(session)
+            usage = await self.images.usage(session, [image.name for image in listed])
+            return [self._view(image, usage.get(image.name, 0)) for image in listed]
 
     async def get(self, actor: Actor, session_id: UUID, image_id: UUID) -> dict:
         async with self.database.transaction(actor.tenant_id) as session:
             await self._session_user(session, actor, session_id)
-            return self._view(await self._load(session, image_id))
+            image = await self._load(session, image_id)
+            usage = await self.images.usage(session, [image.name])
+            return self._view(image, usage.get(image.name, 0))
 
     async def create(self, actor: Actor, session_id: UUID, name: str, description: str) -> dict:
         try:
@@ -200,6 +209,9 @@ class ImageService:
             raise _problem(IMAGE_INVALID, str(exc), 422) from exc
         except StoreError as exc:
             raise _problem(IMAGE_STORE_ERROR, str(exc), 503) from exc
+        return await self._publish(actor, image_id, received, expected_sha256, store)
+
+    async def _publish(self, actor, image_id, received, expected_sha256, store) -> dict:
         try:
             if expected_sha256 and received.sha256 != expected_sha256:
                 raise _problem(
@@ -225,6 +237,56 @@ class ImageService:
                 return self._view(image)
         finally:
             received.path.unlink(missing_ok=True)
+
+    async def upload_offset(self, actor: Actor, session_id: UUID, image_id: UUID) -> int:
+        async with self.database.transaction(actor.tenant_id) as session:
+            await self._admin(session, actor, session_id)
+            await self._load(session, image_id)
+            root = await self._root(session)
+        return await asyncio.to_thread(ImageStore(root).chunk_offset, image_id)
+
+    async def upload_chunk(
+        self,
+        actor: Actor,
+        session_id: UUID,
+        image_id: UUID,
+        offset: int,
+        chunks: AsyncIterator[bytes],
+        complete: bool,
+        expected_sha256: str | None,
+    ) -> dict:
+        """Resumable upload: append at ``offset``; the final chunk verifies and publishes."""
+        async with self.database.transaction(actor.tenant_id) as session:
+            await self._admin(session, actor, session_id)
+            image = await self._load(session, image_id)
+            if image.status not in {"UPLOADING", "FAILED"} or image.source_url:
+                raise BizError(*INVALID_STATE, http_status=409)
+            root = await self._root(session)
+            view = self._view(image)
+        store = ImageStore(root)
+        try:
+            size = await store.append(image_id, offset, chunks, self.max_bytes)
+        except TooLarge as exc:
+            raise _problem(IMAGE_INVALID, str(exc), 413) from exc
+        except (OffsetMismatch, UploadBusy) as exc:
+            raise _problem(INVALID_STATE, str(exc), 409) from exc
+        except StoreError as exc:
+            raise _problem(IMAGE_STORE_ERROR, str(exc), 503) from exc
+        if not complete:
+            return {"offset": size, "complete": False, "image": view}
+        try:
+            received = await asyncio.to_thread(store.finish, image_id)
+        except InvalidImage as exc:
+            await asyncio.to_thread(store.discard_chunks, image_id)
+            raise _problem(IMAGE_INVALID, str(exc), 422) from exc
+        except StoreError as exc:
+            raise _problem(IMAGE_STORE_ERROR, str(exc), 503) from exc
+        try:
+            published = await self._publish(actor, image_id, received, expected_sha256, store)
+        except BizError:
+            await asyncio.to_thread(store.discard_chunks, image_id)
+            raise
+        return {"offset": size, "complete": True, "image": published}
 
     async def verify(self, actor: Actor, session_id: UUID, image_id: UUID) -> dict:
         async with self.database.transaction(actor.tenant_id) as session:

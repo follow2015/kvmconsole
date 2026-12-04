@@ -23,6 +23,8 @@ from app.schemas.images import (
     SourceHosts,
     StoreRelocation,
     SyncRequest,
+    UploadChunkResult,
+    UploadOffset,
 )
 from app.schemas.instances import AcceptedOperation, CreateInstanceRequest
 from app.security.tokens import unauthorized
@@ -342,6 +344,34 @@ async def upload_image(
 ) -> ImageResponse:
     return ImageResponse(
         **await service.upload(*identity, image_id, request.stream(), expected_sha256)
+    )
+
+
+@router.get("/images/{image_id}/upload", tags=["镜像"])
+async def upload_progress(image_id: UUID, identity: Identity, service: Images) -> UploadOffset:
+    return UploadOffset(offset=await service.upload_offset(*identity, image_id))
+
+
+@router.patch("/images/{image_id}/content", tags=["镜像"])
+async def upload_image_chunk(
+    image_id: UUID,
+    request: Request,
+    identity: Identity,
+    service: Images,
+    upload_offset: Annotated[int, Header(alias="Upload-Offset", ge=0)],
+    upload_complete: Annotated[bool, Header(alias="Upload-Complete")] = False,
+    expected_sha256: Sha256Header = None,
+) -> UploadChunkResult:
+    result = await service.upload_chunk(
+        *identity,
+        image_id,
+        upload_offset,
+        request.stream(),
+        upload_complete,
+        expected_sha256,
+    )
+    return UploadChunkResult(
+        offset=result["offset"], complete=result["complete"], image=ImageResponse(**result["image"])
     )
 
 

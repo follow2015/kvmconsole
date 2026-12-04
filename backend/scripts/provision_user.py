@@ -16,6 +16,11 @@ def main() -> None:
     parser.add_argument("--tenant", type=UUID, required=True)
     parser.add_argument("--project", type=UUID, required=True)
     parser.add_argument("--username", required=True)
+    parser.add_argument(
+        "--platform-admin",
+        action="store_true",
+        help="allow managing the global image catalogue and image settings",
+    )
     parser.add_argument("--actor", required=True, help="audited operator identity")
     args = parser.parse_args()
     password = getpass.getpass("New user password: ")
@@ -35,7 +40,11 @@ def main() -> None:
             user = uuid4()
             connection.execute(
                 UserAccount.__table__.insert().values(
-                    id=user, tenant_id=args.tenant, username=args.username, password_hash=encoded
+                    id=user,
+                    tenant_id=args.tenant,
+                    username=args.username,
+                    password_hash=encoded,
+                    platform_admin=args.platform_admin,
                 )
             )
             connection.execute(
@@ -51,7 +60,11 @@ def main() -> None:
                     action="USER_PROVISIONED",
                     trace_id=uuid4(),
                     resource_id=user,
-                    detail={"project_id": str(project), "role": "VIEWER"},
+                    detail={
+                        "project_id": str(project),
+                        "role": "VIEWER",
+                        "platform_admin": args.platform_admin,
+                    },
                 )
             )
     finally:

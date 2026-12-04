@@ -288,6 +288,11 @@
             "format": "date-time",
             "title": "Updated At",
             "type": "string"
+          },
+          "use_count": {
+            "default": 0,
+            "title": "Use Count",
+            "type": "integer"
           }
         },
         "required": [
@@ -941,6 +946,41 @@
         "title": "TokenResponse",
         "type": "object"
       },
+      "UploadChunkResult": {
+        "properties": {
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "image": {
+            "$ref": "#/components/schemas/ImageResponse"
+          },
+          "offset": {
+            "title": "Offset",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "complete",
+          "image",
+          "offset"
+        ],
+        "title": "UploadChunkResult",
+        "type": "object"
+      },
+      "UploadOffset": {
+        "properties": {
+          "offset": {
+            "title": "Offset",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "offset"
+        ],
+        "title": "UploadOffset",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "ctx": {
@@ -1503,6 +1543,89 @@
       }
     },
     "/api/v1/images/{image_id}/content": {
+      "patch": {
+        "operationId": "upload_image_chunk_api_v1_images__image_id__content_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "image_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Image Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Upload-Offset",
+            "required": true,
+            "schema": {
+              "minimum": 0,
+              "title": "Upload-Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Upload-Complete",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Upload-Complete",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Content-SHA256",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Content-Sha256"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadChunkResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Upload Image Chunk",
+        "tags": [
+          "镜像"
+        ]
+      },
       "put": {
         "description": "Raw qcow2 bytes as the request body (not multipart), streamed to disk and hashed.",
         "operationId": "upload_image_api_v1_images__image_id__content_put",
@@ -1850,6 +1973,54 @@
           }
         ],
         "summary": "Sync Image",
+        "tags": [
+          "镜像"
+        ]
+      }
+    },
+    "/api/v1/images/{image_id}/upload": {
+      "get": {
+        "operationId": "upload_progress_api_v1_images__image_id__upload_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "image_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Image Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadOffset"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Upload Progress",
         "tags": [
           "镜像"
         ]
