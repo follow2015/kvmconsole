@@ -73,7 +73,15 @@ async def test_enroll_then_heartbeat_then_rotate_server_certificate(entry):
     context = await mtls_context(tmp_path, ca_file, client_pem, key)
     reader, writer = await connect(report_port, context)
     try:
-        beat = json.dumps({"agent_version": "t", "protocol_version": 1}).encode()
+        beat = json.dumps(
+            {
+                "agent_version": "t",
+                "protocol_version": 1,
+                "ready": True,
+                "capacity": {"vcpu": 8, "memory_mb": 8192, "disk_gb": 100},
+                "operations": ["INSTANCE_CREATE"],
+            }
+        ).encode()
         assert (await request(reader, writer, "POST", "/internal/v1/heartbeat", beat))[0] == 200
         async with db.transaction("verify", uuid4()) as session:
             row = (
@@ -206,7 +214,13 @@ async def test_stale_nodes_go_offline_and_heartbeat_restores_them(entry):
     pems = {}
     for node, token in tokens.items():
         pems[node] = (await repo.enroll(token, key_and_csr()[1], uuid4())).encode()
-        await repo.heartbeat(pems[node], node, "t")
+        await repo.heartbeat(
+            pems[node],
+            node,
+            "t",
+            ready=True,
+            capacity={"vcpu": 8, "memory_mb": 8192, "disk_gb": 100},
+        )
     async with db.transaction("age", uuid4()) as session:
         await session.execute(
             text(
@@ -231,8 +245,20 @@ async def test_stale_nodes_go_offline_and_heartbeat_restores_them(entry):
             ).all()
         )
     assert states == {ids[0]: "OFFLINE", ids[1]: "DRAINING"}
-    await repo.heartbeat(pems[ids[0]], ids[0], "t")
-    await repo.heartbeat(pems[ids[1]], ids[1], "t")
+    await repo.heartbeat(
+        pems[ids[0]],
+        ids[0],
+        "t",
+        ready=True,
+        capacity={"vcpu": 8, "memory_mb": 8192, "disk_gb": 100},
+    )
+    await repo.heartbeat(
+        pems[ids[1]],
+        ids[1],
+        "t",
+        ready=True,
+        capacity={"vcpu": 8, "memory_mb": 8192, "disk_gb": 100},
+    )
     async with db.transaction("verify", uuid4()) as session:
         states = dict(
             (

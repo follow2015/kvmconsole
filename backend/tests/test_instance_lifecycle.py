@@ -7,12 +7,14 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg import sql
 from sqlalchemy import text
 
 from app.agent import agent_pb2 as pb
 from app.core.errors import BizError
 from app.domain.catalog import build_registry
 from app.domain.operations import Actor
+from app.persistence import lifecycle as placement
 from app.schemas.instances import InstanceSpecIn
 from app.services.instances import InstanceService
 from tests.agent_reference import AgentError
@@ -48,7 +50,8 @@ async def seed(w, role="OPERATOR", capacity=None):
     capacity = capacity or {"vcpu": 4, "memory_mb": 8192, "disk_gb": 100}
     with psycopg.connect(raw_url()) as conn:
         conn.execute(
-            "UPDATE t_node SET capacity=%s::jsonb WHERE id=%s",
+            "UPDATE t_node SET capacity=%s::jsonb, "
+            'capabilities=\'{"ready":true,"operations":["INSTANCE_CREATE"]}\'::jsonb WHERE id=%s',
             (json.dumps(capacity), w.node_id),
         )
         conn.execute("UPDATE t_node SET status='OFFLINE' WHERE id<>%s", (w.node_id,))
@@ -132,7 +135,13 @@ def lifecycle(instance_id) -> str:
 
 async def create(w, key=None, **kw):
     return await w.service.create(
-        w.user, w.session_id, key or uuid4().hex, w.project, kw.get("spec", spec())
+        w.user,
+        w.session_id,
+        key or uuid4().hex,
+        w.project,
+        kw.get("spec", spec()),
+        site_id=kw.get("site_id", query("SELECT site_id FROM t_node WHERE id=%s", w.node_id)[0][0]),
+        node_id=kw.get("node_id"),
     )
 
 
@@ -158,6 +167,95 @@ async def test_idempotent_replay_and_conflict(world):  # noqa: F811
     with pytest.raises(BizError) as caught:
         await create(world, key="same", spec=spec(vcpu=3))
     assert caught.value.code == 2003
+
+
+async def test_concurrent_same_key_create_replays_once(world):  # noqa: F811
+    await seed(world)
+    before = query("SELECT use_count FROM t_image_use WHERE image_name='debian-12'")
+    count = before[0][0] if before else 0
+    replies = await asyncio.gather(*(create(world, key="concurrent") for _ in range(6)))
+    assert all(reply == replies[0] for reply in replies)
+    assert used(world) == (2, 1024, 10)
+    assert (
+        query("SELECT use_count FROM t_image_use WHERE image_name='debian-12'")[0][0] == count + 1
+    )
+    instance = replies[0]["instance_id"]
+    assert query("SELECT count(*) FROM t_instance WHERE id=%s", instance)[0][0] == 1
+    assert (
+        query(
+            "SELECT count(*) FROM t_audit_event WHERE tenant_id=%s AND resource_id=%s "
+            "AND action='INSTANCE_CREATE'",
+            world.actor.tenant_id,
+            instance,
+        )[0][0]
+        == 1
+    )
+    assert (
+        query("SELECT count(*) FROM t_operation WHERE tenant_id=%s", world.actor.tenant_id)[0][0]
+        == 1
+    )
+
+
+async def test_concurrent_same_key_different_create_payload_conflicts(world):  # noqa: F811
+    await seed(world)
+    replies = await asyncio.gather(
+        create(world, key="competing", spec=spec(vcpu=1)),
+        create(world, key="competing", spec=spec(vcpu=3)),
+        return_exceptions=True,
+    )
+    accepted = [reply for reply in replies if isinstance(reply, dict)]
+    refused = [reply for reply in replies if isinstance(reply, BizError)]
+    assert len(accepted) == len(refused) == 1
+    assert refused[0].code == 2003
+    assert refused[0].http_status == 409
+    reserved = 1 if isinstance(replies[0], dict) else 3
+    assert used(world) == (reserved, 1024, 10)
+
+
+async def test_rejected_create_rolls_back_key_for_retry(world):  # noqa: F811
+    await seed(world, capacity={"vcpu": 1, "memory_mb": 8192, "disk_gb": 100})
+    with pytest.raises(BizError) as caught:
+        await create(world, key="retry-after-capacity")
+    assert caught.value.code == 4002
+    assert (
+        query(
+            "SELECT count(*) FROM t_idempotency_request WHERE tenant_id=%s AND key=%s",
+            world.actor.tenant_id,
+            "retry-after-capacity",
+        )[0][0]
+        == 0
+    )
+    with psycopg.connect(raw_url()) as conn:
+        conn.execute(
+            "UPDATE t_node SET capacity=%s::jsonb WHERE id=%s",
+            (json.dumps({"vcpu": 4, "memory_mb": 8192, "disk_gb": 100}), world.node_id),
+        )
+        conn.commit()
+    accepted = await create(world, key="retry-after-capacity")
+    assert accepted["instance_id"]
+    assert used(world) == (2, 1024, 10)
+
+
+async def test_create_and_power_compete_for_one_tenant_key(world):  # noqa: F811
+    await seed(world)
+    original = await create(world)
+    await drive(world, original["operation_id"], {"SUCCEEDED"})
+    replies = await asyncio.gather(
+        create(world, key="cross-operation"),
+        world.service.operate(
+            world.user,
+            world.session_id,
+            "cross-operation",
+            original["instance_id"],
+            "INSTANCE_STOP",
+        ),
+        return_exceptions=True,
+    )
+    accepted = [reply for reply in replies if isinstance(reply, dict)]
+    refused = [reply for reply in replies if isinstance(reply, BizError)]
+    assert len(accepted) == len(refused) == 1
+    assert refused[0].code == 2003
+    assert used(world) == ((4, 2048, 20) if isinstance(replies[0], dict) else (2, 1024, 10))
 
 
 async def test_concurrent_creates_never_overcommit(world):  # noqa: F811
@@ -265,6 +363,154 @@ async def test_no_online_node_is_refused(world):  # noqa: F811
         )[0][0]
         == 0
     )
+
+
+async def test_creation_is_scoped_to_requested_site_and_node(world):  # noqa: F811
+    await seed(world)
+    site = query("SELECT site_id FROM t_node WHERE id=%s", world.node_id)[0][0]
+    for target in ({"site_id": uuid4()}, {"site_id": site, "node_id": uuid4()}):
+        with pytest.raises(BizError) as caught:
+            await create(world, **target)
+        assert caught.value.code == 4002
+    accepted = await create(world, site_id=site, node_id=world.node_id)
+    assert str(
+        query(
+            "SELECT node_id FROM t_instance_placement WHERE instance_id=%s", accepted["instance_id"]
+        )[0][0]
+    ) == str(world.node_id)
+
+
+@pytest.mark.parametrize("disabled", ["site", "region"])
+async def test_creation_rejects_disabled_topology(world, disabled):  # noqa: F811
+    await seed(world)
+    site, region = query(
+        "SELECT s.id,s.region_id FROM t_site s JOIN t_node n ON n.site_id=s.id WHERE n.id=%s",
+        world.node_id,
+    )[0]
+    table, identity = ("t_site", site) if disabled == "site" else ("t_region", region)
+    async with await psycopg.AsyncConnection.connect(raw_url()) as conn:
+        await conn.execute(
+            sql.SQL("UPDATE {} SET status='DISABLED' WHERE id=%s").format(sql.Identifier(table)),
+            (identity,),
+        )
+    with pytest.raises(BizError) as caught:
+        await create(world, site_id=site)
+    assert caught.value.code == 4002
+
+
+async def test_idempotency_binds_site_and_node_selection(world):  # noqa: F811
+    await seed(world)
+    first = await create(world, key="placement")
+    assert first == await create(world, key="placement")
+    for change in ({"site_id": uuid4()}, {"node_id": world.node_id}):
+        with pytest.raises(BizError) as caught:
+            await create(world, key="placement", **change)
+        assert caught.value.code == 2003
+
+
+@pytest.mark.parametrize("status", ["DRAINING", "QUARANTINED", "OFFLINE", "ENROLLING"])
+async def test_scheduler_rechecks_node_status_after_candidate_read(world, monkeypatch, status):  # noqa: F811
+    await seed(world)
+    original = placement._locked_node
+
+    async def change_then_lock(session, node_id):
+        async with await psycopg.AsyncConnection.connect(raw_url()) as conn:
+            await conn.execute("UPDATE t_node SET status=%s WHERE id=%s", (status, node_id))
+        return await original(session, node_id)
+
+    monkeypatch.setattr(placement, "_locked_node", change_then_lock)
+    with pytest.raises(BizError) as caught:
+        await create(world)
+    assert caught.value.code == 4002
+    assert (
+        query(
+            "SELECT count(*) FROM t_instance WHERE tenant_id=%s AND lifecycle='PENDING'",
+            world.actor.tenant_id,
+        )[0][0]
+        == 0
+    )
+    assert (
+        query("SELECT count(*) FROM t_node_allocation WHERE node_id=%s", world.node_id)[0][0] == 0
+    )
+
+
+async def test_scheduler_rechecks_topology_after_candidate_read(world, monkeypatch):  # noqa: F811
+    await seed(world)
+    site = query("SELECT site_id FROM t_node WHERE id=%s", world.node_id)[0][0]
+    region = query("SELECT region_id FROM t_site WHERE id=%s", site)[0][0]
+
+    original = placement._locked_node
+    for table, identity in (("t_site", site), ("t_region", region)):
+
+        async def change_then_lock(session, node_id, _table=table, _identity=identity):
+            async with await psycopg.AsyncConnection.connect(raw_url()) as conn:
+                await conn.execute(
+                    sql.SQL("UPDATE {} SET status='DISABLED' WHERE id=%s").format(
+                        sql.Identifier(_table)
+                    ),
+                    (_identity,),
+                )
+            return await original(session, node_id)
+
+        monkeypatch.setattr(placement, "_locked_node", change_then_lock)
+        with pytest.raises(BizError) as caught:
+            await create(world)
+        assert caught.value.code == 4002
+        assert (
+            query(
+                "SELECT count(*) FROM t_instance WHERE tenant_id=%s AND lifecycle='PENDING'",
+                world.actor.tenant_id,
+            )[0][0]
+            == 0
+        )
+        async with await psycopg.AsyncConnection.connect(raw_url()) as conn:
+            await conn.execute(
+                sql.SQL("UPDATE {} SET status='ACTIVE' WHERE id=%s").format(sql.Identifier(table)),
+                (identity,),
+            )
+    monkeypatch.setattr(placement, "_locked_node", original)
+
+
+async def test_scheduler_rechecks_capacity_after_candidate_read(world, monkeypatch):  # noqa: F811
+    await seed(world)
+    original = placement._locked_node
+
+    async def shrink_then_lock(session, node_id):
+        async with await psycopg.AsyncConnection.connect(raw_url()) as conn:
+            await conn.execute(
+                "UPDATE t_node SET capacity=%s::jsonb WHERE id=%s",
+                (json.dumps({"vcpu": 1, "memory_mb": 512, "disk_gb": 5}), node_id),
+            )
+        return await original(session, node_id)
+
+    monkeypatch.setattr(placement, "_locked_node", shrink_then_lock)
+    with pytest.raises(BizError) as caught:
+        await create(world)
+    assert caught.value.code == 4002
+    assert (
+        query("SELECT count(*) FROM t_node_allocation WHERE node_id=%s", world.node_id)[0][0] == 0
+    )
+
+
+async def test_node_admission_lock_blocks_admin_changes_until_commit(world, monkeypatch):  # noqa: F811
+    await seed(world)
+    original = placement._locked_allocation
+
+    async def check_node_lock(session, node_id):
+        async with await psycopg.AsyncConnection.connect(raw_url()) as conn:
+            await conn.execute("SET LOCAL lock_timeout='100ms'")
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                await conn.execute("UPDATE t_node SET status='DRAINING' WHERE id=%s", (node_id,))
+            await conn.rollback()
+        return await original(session, node_id)
+
+    monkeypatch.setattr(placement, "_locked_allocation", check_node_lock)
+    accepted = await create(world)
+    assert accepted["instance_id"]
+    assert used(world) == (2, 1024, 10)
+    async with await psycopg.AsyncConnection.connect(raw_url()) as conn:
+        await conn.execute("SET LOCAL lock_timeout='1s'")
+        await conn.execute("UPDATE t_node SET status='DRAINING' WHERE id=%s", (world.node_id,))
 
 
 async def test_power_operations_run_on_active_instances_only(world):  # noqa: F811

@@ -21,6 +21,7 @@ import (
 	"kvmconsole/agent/internal/journal"
 	"kvmconsole/agent/internal/libvirtprovider"
 	"kvmconsole/agent/internal/pb"
+	"kvmconsole/agent/internal/report"
 	"kvmconsole/agent/internal/server"
 	"kvmconsole/agent/internal/tlsconfig"
 )
@@ -36,6 +37,10 @@ func main() {
 	network := flag.String("network", "default", "libvirt network guests attach to")
 	imageCA := flag.String("image-ca", "", "PEM CA for the control plane image blob endpoint (default system roots)")
 	imageHTTP := flag.Bool("image-allow-http", false, "allow plain-http image URLs (lab only; sha256 is still enforced)")
+	reportURL := flag.String("report-url", "", "control plane HTTPS origin for periodic mTLS heartbeats")
+	clientCert := flag.String("client-cert", "/etc/kvm-agent/client.crt", "node CLIENT certificate for reports")
+	clientKey := flag.String("client-key", "/etc/kvm-agent/client.key", "node CLIENT key for reports")
+	reportCA := flag.String("report-ca", "", "report server CA (defaults to node-ca)")
 	revocations := flag.String("revocations", "", "PEM CRL or hex serial list (one per line)")
 	// TEST ONLY: let a payload "domain" override the instance UUID as the libvirt domain.
 	// Production launchers must leave this false so operations cannot be redirected away
@@ -62,6 +67,7 @@ func main() {
 	}
 	// A nil *Provider inside the interface would not be nil, so only pass a working provider.
 	var provider executor.Provider
+	var reporterSource report.Source
 	if p, err := libvirtprovider.New(*libvirtURI, libvirtprovider.Options{
 		Pool: *pool, Network: *network, AllowDomainOverride: *allowDomainOverride,
 		ImageCA: *imageCA, ImageAllowHTTP: *imageHTTP,
@@ -69,6 +75,7 @@ func main() {
 		log.Printf("libvirt provider unavailable (operations fail closed): %v", err)
 	} else {
 		provider = p
+		reporterSource = p
 	}
 	exec := executor.New(ctx, j, provider, specs)
 
@@ -110,6 +117,21 @@ func main() {
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
 		log.Fatalf("listen: %v", err)
+	}
+	if *reportURL != "" {
+		caPath := *reportCA
+		if caPath == "" {
+			caPath = *ca
+		}
+		operations := make([]string, 0, len(specs))
+		for operation := range specs {
+			operations = append(operations, operation)
+		}
+		reporter, err := report.New(*reportURL, *clientCert, *clientKey, caPath, "0.1.0", reporterSource, operations)
+		if err != nil {
+			log.Fatalf("report client: %v", err)
+		}
+		go reporter.Serve(ctx)
 	}
 	go func() {
 		<-ctx.Done()

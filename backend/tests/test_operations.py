@@ -23,6 +23,7 @@ from app.persistence.models import (
     Instance,
     InstanceSpec,
     InstanceStatus,
+    IdempotencyRequest,
     Operation,
     OperationFence,
 )
@@ -96,6 +97,37 @@ async def test_idempotency_concurrent_replay_and_conflict(kernel):
             )
             == 1
         )
+
+
+async def test_committed_incomplete_idempotency_key_fails_closed(kernel):
+    db, actor, _, operations, ids = kernel
+    key = uuid4().hex
+    async with db.transaction(actor.tenant_id) as session:
+        assert await operations.replay(session, actor, key, "TEST_REBOOT", ids[:1], {}) is None
+    with pytest.raises(Conflict, match="no committed response"):
+        await submit(db, actor, operations, ids[:1], key)
+    async with db.transaction(actor.tenant_id) as session:
+        assert (await session.scalars(select(Operation))).all() == []
+        request = await session.get(IdempotencyRequest, (actor.tenant_id, key))
+        assert request is not None
+        assert request.response is None
+
+
+async def test_incomplete_key_cannot_be_reused_by_a_later_transaction_on_same_session(kernel):
+    db, actor, _, operations, ids = kernel
+    key = uuid4().hex
+    async with db.transaction(actor.tenant_id) as session:
+        assert await operations.replay(session, actor, key, "TEST_REBOOT", ids[:1], {}) is None
+    try:
+        async with session.begin():
+            await session.execute(
+                text("SELECT set_config('app.tenant_id', :tenant, true)"),
+                {"tenant": str(actor.tenant_id)},
+            )
+            with pytest.raises(Conflict, match="no committed response"):
+                await operations.submit(session, actor, key, "TEST_REBOOT", ids[:1], {})
+    finally:
+        await session.close()
 
 
 async def test_overlapping_multiresource_admission_serializes(kernel):

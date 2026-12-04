@@ -26,7 +26,7 @@ class OperationRepository:
     def __init__(self, registry: OperationRegistry):
         self.registry = registry
 
-    async def submit(
+    async def _request(
         self,
         session: AsyncSession,
         actor: Actor,
@@ -34,14 +34,17 @@ class OperationRepository:
         operation_type: str,
         resource_ids: tuple[UUID, ...],
         payload: dict,
-    ) -> dict:
+    ) -> IdempotencyRequest:
         authorize(session, actor)
-        contract = self.registry.get(operation_type)
+        self.registry.get(operation_type)
         if not key or len(key) > 200:
             raise ValueError("idempotency key must contain 1..200 characters")
-        ids = tuple(sorted(set(resource_ids)))
         request_hash = fingerprint(
-            {"type": operation_type, "resources": [str(i) for i in ids], "payload": payload}
+            {
+                "type": operation_type,
+                "resources": [str(i) for i in sorted(set(resource_ids))],
+                "payload": payload,
+            }
         )
         inserted = (
             await session.execute(
@@ -56,11 +59,31 @@ class OperationRepository:
         )
         if request is None:
             raise RuntimeError("idempotency insert did not resolve")
-        if inserted is None:
-            if request.request_hash != request_hash:
-                raise Conflict("idempotency key has a different request")
-            if request.response is None:
-                raise Conflict("idempotency request has no committed response")
+        if request.request_hash != request_hash:
+            raise Conflict("idempotency key has a different request")
+        transaction = session.get_transaction()
+        reservations = session.info.setdefault("idempotency_reservations", {})
+        identity = (actor.tenant_id, key)
+        if inserted is not None:
+            reservations[identity] = transaction
+        elif request.response is None and reservations.get(identity) is not transaction:
+            raise Conflict("idempotency request has no committed response")
+        return request
+
+    async def submit(
+        self,
+        session: AsyncSession,
+        actor: Actor,
+        key: str,
+        operation_type: str,
+        resource_ids: tuple[UUID, ...],
+        payload: dict,
+    ) -> dict:
+        authorize(session, actor)
+        contract = self.registry.get(operation_type)
+        ids = tuple(sorted(set(resource_ids)))
+        request = await self._request(session, actor, key, operation_type, ids, payload)
+        if request.response is not None:
             return request.response
         await lock_instances(session, actor.tenant_id, ids)
         await ensure_unfenced(session, ids)
@@ -70,7 +93,7 @@ class OperationRepository:
             id=operation_id,
             tenant_id=actor.tenant_id,
             type=operation_type,
-            request_hash=request_hash,
+            request_hash=request.request_hash,
             recovery_policy=contract.recovery_policy.value,
             contract_version=contract.version,
             probe=contract.probe,
@@ -111,19 +134,7 @@ class OperationRepository:
         resource_ids: tuple[UUID, ...],
         payload: dict,
     ) -> dict | None:
-        authorize(session, actor)
-        request_hash = fingerprint(
-            {
-                "type": operation_type,
-                "resources": [str(i) for i in sorted(set(resource_ids))],
-                "payload": payload,
-            }
-        )
-        request = await session.get(IdempotencyRequest, (actor.tenant_id, key))
-        if request is None:
-            return None
-        if request.request_hash != request_hash:
-            raise Conflict("idempotency key has a different request")
+        request = await self._request(session, actor, key, operation_type, resource_ids, payload)
         return request.response
 
     async def claim(

@@ -17,6 +17,8 @@ class InstanceSpecIn(BaseModel):
 class CreateInstanceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     project_id: UUID
+    site_id: UUID
+    node_id: UUID | None = None
     spec: InstanceSpecIn
 
 

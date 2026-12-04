@@ -244,6 +244,7 @@ async def test_session_expiry_and_suspended_tenant_fail_closed(auth_environment)
     assert (
         await client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
     ).status_code == 401
+
     tokens = await login(auth_environment)
     async with db.transaction(tenant) as session:
         await session.execute(text("UPDATE t_tenant SET status='SUSPENDED'"))
@@ -253,3 +254,289 @@ async def test_session_expiry_and_suspended_tenant_fail_closed(auth_environment)
     assert (
         await client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
     ).status_code == 401
+
+
+async def test_instance_list_paginates_without_duplicates_and_matches_detail(auth_environment):
+    client, _, db, tenant, user, _, original, _ = auth_environment
+    async with db.transaction(tenant) as session:
+        project = (
+            await session.execute(
+                text("SELECT project_id FROM t_instance WHERE id=:id"), {"id": original}
+            )
+        ).scalar_one()
+        expected = [original]
+        expected.extend(
+            [
+                await InstanceRepository().create(
+                    session, Actor(tenant, str(user), uuid4()), project, {"name": f"vm-{index}"}
+                )
+                for index in range(4)
+            ]
+        )
+    headers = authorization(await login(auth_environment))
+    found, cursor = [], None
+    while True:
+        params = {"limit": 2}
+        if cursor:
+            params["cursor"] = cursor
+        response = await client.get("/api/v1/instances", headers=headers, params=params)
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        page = response.json()
+        assert 1 <= len(page["items"]) <= 2
+        for item in page["items"]:
+            detail = await client.get(f"/api/v1/instances/{item['id']}", headers=headers)
+            assert item == detail.json()
+            found.append(item["id"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+        assert cursor == page["items"][-1]["id"]
+        assert len(found) <= len(expected)
+    assert found == sorted(str(instance) for instance in expected)
+
+
+async def test_instance_list_hides_unjoined_projects_and_filters_lifecycle(auth_environment):
+    client, _, db, tenant, user, _, original, _ = auth_environment
+    hidden_project = uuid4()
+    async with db.transaction(tenant) as session:
+        project = (
+            await session.execute(
+                text("SELECT project_id FROM t_instance WHERE id=:id"), {"id": original}
+            )
+        ).scalar_one()
+        await session.execute(
+            text("INSERT INTO t_project(id,tenant_id,name) VALUES (:p,:t,'hidden')"),
+            {"p": hidden_project, "t": tenant},
+        )
+        actor = Actor(tenant, str(user), uuid4())
+        await InstanceRepository().create(session, actor, hidden_project, {"name": "secret"})
+        deleted = await InstanceRepository().create(
+            session, actor, project, {}, lifecycle="DELETED"
+        )
+    headers = authorization(await login(auth_environment))
+    listed = await client.get("/api/v1/instances", headers=headers)
+    assert [item["id"] for item in listed.json()["items"]] == [str(original)]
+    listed = await client.get(
+        "/api/v1/instances",
+        headers=headers,
+        params={"lifecycle": "DELETED", "project_id": str(project)},
+    )
+    assert [item["id"] for item in listed.json()["items"]] == [str(deleted)]
+    for project_id in (hidden_project, uuid4()):
+        response = await client.get(
+            "/api/v1/instances", headers=headers, params={"project_id": str(project_id)}
+        )
+        assert response.status_code == 200
+        assert response.json() == {"items": [], "next_cursor": None}
+
+
+async def test_instance_list_rechecks_membership_between_pages(auth_environment):
+    client, _, db, tenant, user, _, instance, _ = auth_environment
+    headers = authorization(await login(auth_environment))
+    assert (await client.get("/api/v1/instances", headers=headers)).json()["items"]
+    async with db.transaction(tenant) as session:
+        await session.execute(
+            text("DELETE FROM t_project_membership WHERE user_id=:u"), {"u": user}
+        )
+    response = await client.get(
+        "/api/v1/instances", headers=headers, params={"cursor": str(instance)}
+    )
+    assert response.json() == {"items": [], "next_cursor": None}
+    assert (await client.get("/api/v1/instances", headers=headers)).json()["items"] == []
+
+
+async def test_instance_list_isolates_authenticated_tenants(auth_environment):
+    client, service, db, _, _, _, _, _ = auth_environment
+    tenant, user = uuid4(), uuid4()
+    password = secrets.token_urlsafe(24)
+    encoded = await asyncio.to_thread(password_hash, password)
+    async with db.transaction(tenant) as session:
+        await session.execute(
+            text("INSERT INTO t_tenant(id,name) VALUES (:t,:n)"), {"t": tenant, "n": str(tenant)}
+        )
+        await session.execute(
+            text(
+                "INSERT INTO t_user_account(id,tenant_id,username,password_hash) "
+                "VALUES (:u,:t,'list-other',:h)"
+            ),
+            {"u": user, "t": tenant, "h": encoded},
+        )
+    tokens = await service.login(tenant, "list-other", password, uuid4())
+    response = await client.get("/api/v1/instances", headers=authorization(tokens))
+    assert response.status_code == 200
+    assert response.json() == {"items": [], "next_cursor": None}
+
+
+async def test_instance_list_requires_live_session(auth_environment):
+    client, *_ = auth_environment
+    assert (await client.get("/api/v1/instances")).status_code == 401
+    tokens = await login(auth_environment)
+    headers = authorization(tokens)
+    await client.post("/api/v1/auth/logout", headers=headers)
+    assert (await client.get("/api/v1/instances", headers=headers)).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"limit": 0},
+        {"limit": 201},
+        {"limit": "bad"},
+        {"cursor": "bad"},
+        {"project_id": "bad"},
+        {"lifecycle": "INVALID"},
+    ],
+)
+async def test_instance_list_validates_query(auth_environment, params):
+    client, *_ = auth_environment
+    headers = authorization(await login(auth_environment))
+    response = await client.get("/api/v1/instances", headers=headers, params=params)
+    assert response.status_code == 422
+
+
+async def test_operation_history_paginates_terminal_operations_and_matches_detail(auth_environment):
+    client, _, db, tenant, user, _, instance, initial = auth_environment
+    registry = OperationRegistry(
+        (OperationContract("TEST", 1, "test.probe", RecoveryPolicy.REPLAYABLE, ("INSTANCE",)),)
+    )
+    operations = OperationRepository(registry)
+    actor = Actor(tenant, str(user), uuid4())
+    expected = [str(initial)]
+    async with db.transaction(tenant) as session:
+        await operations.cancel(session, actor, initial)
+        for _ in range(4):
+            accepted = await operations.submit(session, actor, uuid4().hex, "TEST", (instance,), {})
+            expected.append(accepted["operation_id"])
+            await operations.cancel(session, actor, accepted["operation_id"])
+        await session.execute(
+            text("UPDATE t_instance SET lifecycle='DELETED' WHERE id=:i"), {"i": instance}
+        )
+    headers = authorization(await login(auth_environment))
+    found, cursor = [], None
+    while True:
+        params = {"limit": 2}
+        if cursor:
+            params["cursor"] = cursor
+        response = await client.get(
+            f"/api/v1/instances/{instance}/operations", headers=headers, params=params
+        )
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        page = response.json()
+        for item in page["items"]:
+            detail = await client.get(f"/api/v1/operations/{item['id']}", headers=headers)
+            assert item == detail.json()
+            assert item["state"] == "REVOKED"
+            found.append(item["id"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+        assert cursor == page["items"][-1]["id"]
+        assert len(found) <= len(expected)
+    assert found == sorted(expected)
+
+
+async def test_operation_history_hides_multi_project_tasks_without_all_memberships(
+    auth_environment,
+):
+    client, _, db, tenant, user, _, instance, initial = auth_environment
+    operations = OperationRepository(
+        OperationRegistry(
+            (OperationContract("TEST", 1, "test.probe", RecoveryPolicy.REPLAYABLE, ("INSTANCE",)),)
+        )
+    )
+    actor = Actor(tenant, str(user), uuid4())
+    project = uuid4()
+    async with db.transaction(tenant) as session:
+        await operations.cancel(session, actor, initial)
+        await session.execute(
+            text("INSERT INTO t_project(id,tenant_id,name) VALUES (:p,:t,'unjoined')"),
+            {"p": project, "t": tenant},
+        )
+        hidden = await InstanceRepository().create(session, actor, project, {})
+        accepted = await operations.submit(
+            session, actor, uuid4().hex, "TEST", (instance, hidden), {}
+        )
+        await operations.cancel(session, actor, accepted["operation_id"])
+    headers = authorization(await login(auth_environment))
+    response = await client.get(
+        f"/api/v1/instances/{instance}/operations", headers=headers, params={"limit": 1}
+    )
+    assert response.status_code == 200, response.text
+    assert [item["id"] for item in response.json()["items"]] == [str(initial)]
+    assert response.json()["next_cursor"] is None
+    assert (
+        await client.get(f"/api/v1/operations/{accepted['operation_id']}", headers=headers)
+    ).status_code == 404
+    async with db.transaction(tenant) as session:
+        await session.execute(
+            text(
+                "INSERT INTO t_project_membership(tenant_id,user_id,project_id,role) VALUES (:t,:u,:p,'VIEWER')"
+            ),
+            {"t": tenant, "u": user, "p": project},
+        )
+    response = await client.get(f"/api/v1/instances/{instance}/operations", headers=headers)
+    assert {item["id"] for item in response.json()["items"]} == {
+        str(initial),
+        accepted["operation_id"],
+    }
+
+
+async def test_operation_history_requires_current_membership_and_session(auth_environment):
+    client, _, db, tenant, user, _, instance, _ = auth_environment
+    path = f"/api/v1/instances/{instance}/operations"
+    assert (await client.get(path)).status_code == 401
+    headers = authorization(await login(auth_environment))
+    assert (await client.get(path, headers=headers)).status_code == 200
+    assert (
+        await client.get(f"/api/v1/instances/{uuid4()}/operations", headers=headers)
+    ).status_code == 404
+    async with db.transaction(tenant) as session:
+        await session.execute(
+            text("DELETE FROM t_project_membership WHERE user_id=:u"), {"u": user}
+        )
+    assert (await client.get(path, headers=headers)).status_code == 404
+    await client.post("/api/v1/auth/logout", headers=headers)
+    assert (await client.get(path, headers=headers)).status_code == 401
+
+
+@pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 201}, {"cursor": "invalid"}])
+async def test_operation_history_validates_pagination(auth_environment, params):
+    client, _, _, _, _, _, instance, _ = auth_environment
+    headers = authorization(await login(auth_environment))
+    response = await client.get(
+        f"/api/v1/instances/{instance}/operations", headers=headers, params=params
+    )
+    assert response.status_code == 422
+
+
+async def test_project_discovery_is_membership_scoped(auth_environment):
+    client, _, db, tenant, user, _, _, _ = auth_environment
+    headers = authorization(await login(auth_environment))
+    async with db.transaction(tenant) as session:
+        await session.execute(
+            text("INSERT INTO t_project(id,tenant_id,name) VALUES (:p,:t,'hidden-discovery')"),
+            {"p": uuid4(), "t": tenant},
+        )
+    response = await client.get("/api/v1/projects", headers=headers)
+    assert response.status_code == 200, response.text
+    assert [(item["name"], item["role"]) for item in response.json()] == [("first", "VIEWER")]
+    async with db.transaction(tenant) as session:
+        await session.execute(
+            text("DELETE FROM t_project_membership WHERE user_id=:u"), {"u": user}
+        )
+    assert (await client.get("/api/v1/projects", headers=headers)).json() == []
+    assert (await client.get("/api/v1/projects")).status_code == 401
+
+
+async def test_site_discovery_requires_session(auth_environment):
+    client, *_ = auth_environment
+    assert (await client.get("/api/v1/sites")).status_code == 401
+    headers = authorization(await login(auth_environment))
+    response = await client.get("/api/v1/sites", headers=headers)
+    assert response.status_code == 200, response.text
+    for item in response.json():
+        assert set(item) == {"id", "code", "region_id", "region_code", "region_name"}
+    await client.post("/api/v1/auth/logout", headers=headers)
+    assert (await client.get("/api/v1/sites", headers=headers)).status_code == 401

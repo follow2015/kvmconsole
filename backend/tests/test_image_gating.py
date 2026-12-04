@@ -1,6 +1,7 @@
 """Instance creation is gated on image state and placement, and images in use cannot be deleted."""
 
 # ruff: noqa: F811  (pytest fixtures are imported and requested by name)
+import asyncio
 import importlib.util
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from app.agent import agent_pb2 as pb
 from app.core.errors import BizError
 from app.domain.operations import Conflict
 from app.persistence.instances import InstanceRepository
+from app.persistence import lifecycle as placement
 from app.services.instances import InstanceService
 from tests.agent_reference import AgentError
 from tests.test_images import admin_world, args, upload
@@ -100,6 +102,27 @@ async def test_shared_pool_membership_counts(world, tmp_path):
         sql("UPDATE t_node SET image_pool=NULL WHERE id=%s", world.node_id)
 
 
+async def test_scheduler_rechecks_image_pool_after_candidate_read(world, tmp_path, monkeypatch):
+    await admin_world(world, tmp_path)
+    _, image = await upload(world)
+    place(image["id"], f"node:{world.node_id}")
+    original = placement._locked_node
+
+    async def move_then_lock(session, node_id):
+        async with await psycopg.AsyncConnection.connect(raw_url()) as conn:
+            await conn.execute("UPDATE t_node SET image_pool='empty-pool' WHERE id=%s", (node_id,))
+        return await original(session, node_id)
+
+    monkeypatch.setattr(placement, "_locked_node", move_then_lock)
+    before = instances(world)
+    try:
+        await refused(world, 4002)
+        assert instances(world) == before
+        assert use_count() == 0
+    finally:
+        sql("UPDATE t_node SET image_pool=NULL WHERE id=%s", world.node_id)
+
+
 async def test_image_not_ready_is_refused(world, tmp_path):
     await admin_world(world, tmp_path)
     _, image = await upload(world)
@@ -143,6 +166,79 @@ async def test_failed_create_releases_the_image_reference(world, tmp_path):
     assert use_count() == 1
     await drive(world, accepted["operation_id"], {"FAILED"})
     assert use_count() == 0
+
+
+@pytest.mark.parametrize("state", ["PENDING", "RUNNING", "FAILED", "CORRUPT"])
+async def test_only_confirmed_present_replicas_allow_creation(world, tmp_path, state):
+    await admin_world(world, tmp_path)
+    _, image = await upload(world)
+    place(image["id"], f"node:{world.node_id}", state=state)
+    await refused(world, 3026)
+    assert use_count() == 0
+
+
+async def test_pending_removal_blocks_create_and_sync_can_restore_availability(world, tmp_path):
+    await admin_world(world, tmp_path)
+    _, image = await upload(world)
+    place(image["id"], f"node:{world.node_id}")
+    queued = await world.images.act_on_replicas(*args(world), image["id"], None, True, "REMOVE")
+    assert queued[0]["state"] == "PENDING"
+    assert queued[0]["present"] is True
+    await refused(world, 3026)
+    assert use_count() == 0
+    await world.images.sync(*args(world), image["id"], None, True)
+    await refused(world, 3026)
+    place(image["id"], f"node:{world.node_id}")
+    accepted = await create(world)
+    assert accepted["instance_id"]
+    assert use_count() == 1
+
+
+@pytest.mark.parametrize("phase", ["pending", "active", "unknown"])
+async def test_replicas_in_use_cannot_be_removed(world, tmp_path, phase):
+    await admin_world(world, tmp_path)
+    _, image = await upload(world)
+    place(image["id"], f"node:{world.node_id}")
+    if phase == "unknown":
+
+        async def explode(request, hypervisor):
+            raise RuntimeError("agent lost the hypervisor mid-call")
+
+        world.host.agent.behaviors["INSTANCE_CREATE"] = explode
+    accepted = await create(world)
+    if phase != "pending":
+        states = {"SUCCEEDED"} if phase == "active" else {"UNKNOWN", "NEEDS_RECONCILE"}
+        await drive(world, accepted["operation_id"], states)
+    with pytest.raises(BizError) as caught:
+        await world.images.act_on_replicas(*args(world), image["id"], None, True, "REMOVE")
+    assert caught.value.code == 3027
+    assert caught.value.http_status == 409
+    assert use_count() == 1
+    [replica] = await world.images.replica_list(*args(world), image["id"])
+    assert replica["state"] == "PRESENT"
+    assert replica["action"] == "SYNC"
+
+
+async def test_create_and_remove_are_serialized(world, tmp_path):
+    await admin_world(world, tmp_path)
+    _, image = await upload(world)
+    place(image["id"], f"node:{world.node_id}")
+    creation, removal = await asyncio.gather(
+        create(world),
+        world.images.act_on_replicas(*args(world), image["id"], None, True, "REMOVE"),
+        return_exceptions=True,
+    )
+    if isinstance(creation, dict):
+        assert isinstance(removal, BizError)
+        assert removal.code == 3027
+        assert use_count() == 1
+    else:
+        assert isinstance(creation, BizError)
+        assert creation.code == 3026
+        assert isinstance(removal, list)
+        assert removal[0]["action"] == "REMOVE"
+        assert removal[0]["state"] == "PENDING"
+        assert use_count() == 0
 
 
 def backfill_sql():

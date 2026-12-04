@@ -19,6 +19,8 @@ from app.persistence.models import (
     Node,
     NodeAllocation,
     OperationFence,
+    Region,
+    Site,
 )
 
 RESOURCES = ("vcpu", "memory_mb", "disk_gb")
@@ -52,7 +54,8 @@ async def _pools_holding(session: AsyncSession, image: Image) -> set[str]:
         select(ImageReplica.pool_key).where(
             ImageReplica.image_id == image.id,
             ImageReplica.present.is_(True),
-            ImageReplica.state != "CORRUPT",
+            ImageReplica.state == "PRESENT",
+            ImageReplica.action != "REMOVE",
         )
     )
     return set(rows.all())
@@ -75,6 +78,26 @@ async def _locked_allocation(session: AsyncSession, node_id: UUID) -> NodeAlloca
     return row
 
 
+async def _locked_node(session: AsyncSession, node_id: UUID) -> Node | None:
+    return await session.scalar(
+        select(Node)
+        .where(Node.id == node_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+async def _topology_active(session: AsyncSession, site_id: UUID) -> bool:
+    row = (
+        await session.execute(
+            select(Site.status, Region.status)
+            .join(Region, Region.id == Site.region_id)
+            .where(Site.id == site_id)
+        )
+    ).one_or_none()
+    return row is not None and row[0] == "ACTIVE" and row[1] == "ACTIVE"
+
+
 def _fits(node: Node, allocation: NodeAllocation | None, need: dict[str, int]) -> bool:
     for key in RESOURCES:
         used = getattr(allocation, USED[key]) if allocation is not None else 0
@@ -88,6 +111,9 @@ async def reserve(
     tenant_id: UUID,
     instance_id: UUID,
     need: dict[str, int],
+    *,
+    site_id: UUID,
+    node_id: UUID | None = None,
     image: str | None = None,
     require_registered: bool = False,
 ) -> UUID:
@@ -106,8 +132,17 @@ async def reserve(
     candidates = (
         await session.execute(
             select(Node, NodeAllocation)
+            .join(Site, Site.id == Node.site_id)
+            .join(Region, Region.id == Site.region_id)
             .outerjoin(NodeAllocation, NodeAllocation.node_id == Node.id)
-            .where(Node.status == "ONLINE")
+            .where(
+                Node.status == "ONLINE",
+                Node.site_id == site_id,
+                Site.status == "ACTIVE",
+                Region.status == "ACTIVE",
+                Node.capabilities.contains({"ready": True, "operations": ["INSTANCE_CREATE"]}),
+                *([Node.id == node_id] if node_id else []),
+            )
             .order_by(Node.id)
         )
     ).all()
@@ -118,8 +153,21 @@ async def reserve(
     for node, allocation in candidates:
         if not _fits(node, allocation, need):
             continue
-        locked = await _locked_allocation(session, node.id)
-        if not _fits(node, locked, need):
+        current = await _locked_node(session, node.id)
+        if not await _topology_active(session, site_id):
+            continue
+        if (
+            current is None
+            or current.status != "ONLINE"
+            or current.site_id != site_id
+            or current.capabilities.get("ready") is not True
+            or "INSTANCE_CREATE" not in current.capabilities.get("operations", [])
+        ):
+            continue
+        if holding is not None and pool_key(current) not in holding:
+            continue
+        locked = await _locked_allocation(session, current.id)
+        if not _fits(current, locked, need):
             continue
         for key in RESOURCES:
             setattr(locked, USED[key], getattr(locked, USED[key]) + need[key])

@@ -63,9 +63,22 @@ class InstanceService:
         return BizError(*INVALID_STATE, http_status=409)
 
     async def create(
-        self, actor: Actor, session_id: UUID, key: str, project_id: UUID, spec: InstanceSpecIn
+        self,
+        actor: Actor,
+        session_id: UUID,
+        key: str,
+        project_id: UUID,
+        spec: InstanceSpecIn,
+        *,
+        site_id: UUID,
+        node_id: UUID | None = None,
     ) -> dict:
-        payload = {"project_id": str(project_id), "spec": spec.model_dump()}
+        payload = {
+            "project_id": str(project_id),
+            "site_id": str(site_id),
+            "node_id": str(node_id) if node_id else None,
+            "spec": spec.model_dump(),
+        }
         instance_id = uuid5(NAMESPACE, f"{actor.tenant_id}:{key}")
         try:
             async with self.database.transaction(actor.tenant_id) as session:
@@ -91,6 +104,8 @@ class InstanceService:
                         actor.tenant_id,
                         instance_id,
                         lifecycle.demand(payload["spec"]),
+                        site_id=site_id,
+                        node_id=node_id,
                         image=spec.image,
                         require_registered=self.require_registered_image,
                     )

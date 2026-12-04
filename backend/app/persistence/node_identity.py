@@ -1,6 +1,7 @@
 """Atomic enrollment and certificate lifecycle for the dedicated identity role."""
 
 import secrets
+from collections.abc import Sequence
 from datetime import timedelta
 from uuid import UUID, uuid4
 
@@ -252,14 +253,36 @@ class NodeIdentityRepository:
             )
 
     async def heartbeat(
-        self, certificate_pem: bytes, expected_node: UUID, agent_version: str
+        self,
+        certificate_pem: bytes,
+        expected_node: UUID,
+        agent_version: str,
+        *,
+        ready: bool = False,
+        capacity: dict[str, int] | None = None,
+        operations: Sequence[str] | None = None,
     ) -> None:
         async with self.database.transaction("node:" + str(expected_node), uuid4()) as session:
             await self._authenticate(session, certificate_pem, expected_node, "CLIENT")
             node = await self._node(session, expected_node)
             node.last_seen_at = (await session.execute(select(func.clock_timestamp()))).scalar_one()
-            if node.status == "OFFLINE":
-                node.status = "ONLINE"
+            usable = (
+                ready
+                and capacity is not None
+                and all(
+                    type(capacity.get(key)) is int and capacity[key] > 0
+                    for key in ("vcpu", "memory_mb", "disk_gb")
+                )
+            )
+            node.capacity = capacity if usable and capacity is not None else {}
+            node.capabilities = {
+                "ready": usable,
+                "agent_version": agent_version,
+                "protocol_version": 1,
+                "operations": sorted(set(operations or [])) if usable else [],
+            }
+            if node.status in {"ONLINE", "OFFLINE"}:
+                node.status = "ONLINE" if usable else "OFFLINE"
 
     async def mark_stale_offline(self, actor: str, trace: UUID, stale_seconds: int) -> list[UUID]:
         if not 5 <= stale_seconds <= 86400:

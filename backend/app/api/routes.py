@@ -64,6 +64,26 @@ class InstanceResponse(BaseModel):
     conditions: list
 
 
+class ProjectResponse(BaseModel):
+    id: UUID
+    name: str
+    status: str
+    role: Literal["VIEWER", "OPERATOR"]
+
+
+class SiteResponse(BaseModel):
+    id: UUID
+    code: str
+    region_id: UUID
+    region_code: str
+    region_name: str
+
+
+class InstanceListResponse(BaseModel):
+    items: list[InstanceResponse]
+    next_cursor: UUID | None
+
+
 class OperationResponse(BaseModel):
     id: UUID
     type: str
@@ -71,6 +91,11 @@ class OperationResponse(BaseModel):
     attempt: int
     result: dict | None
     error_class: str | None
+
+
+class OperationListResponse(BaseModel):
+    items: list[OperationResponse]
+    next_cursor: UUID | None
 
 
 def auth_service(request: Request) -> AuthService:
@@ -152,6 +177,39 @@ async def logout(
     await service.logout(*identity)
 
 
+@router.get("/projects", tags=["项目"])
+async def list_projects(
+    identity: Identity, service: Annotated[AuthService, Depends(auth_service)]
+) -> list[ProjectResponse]:
+    return [
+        ProjectResponse(**row)
+        for row in await ResourceQueries(service.database).projects(*identity)
+    ]
+
+
+@router.get("/sites", tags=["机房"])
+async def list_sites(
+    identity: Identity, service: Annotated[AuthService, Depends(auth_service)]
+) -> list[SiteResponse]:
+    return [SiteResponse(**row) for row in await ResourceQueries(service.database).sites(*identity)]
+
+
+@router.get("/instances", tags=["实例"])
+async def list_instances(
+    identity: Annotated[tuple[Actor, UUID], Depends(current_identity)],
+    service: Annotated[AuthService, Depends(auth_service)],
+    project_id: UUID | None = None,
+    lifecycle: Literal["PENDING", "ACTIVE", "DELETING", "DELETED"] | None = None,
+    cursor: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> InstanceListResponse:
+    return InstanceListResponse(
+        **await ResourceQueries(service.database).instances(
+            *identity, project_id=project_id, lifecycle=lifecycle, cursor=cursor, limit=limit
+        )
+    )
+
+
 @router.get("/instances/{instance_id}", tags=["实例"])
 async def instance(
     instance_id: UUID,
@@ -174,6 +232,21 @@ async def operation(
     )
 
 
+@router.get("/instances/{instance_id}/operations", tags=["操作"])
+async def instance_operations(
+    instance_id: UUID,
+    identity: Annotated[tuple[Actor, UUID], Depends(current_identity)],
+    service: Annotated[AuthService, Depends(auth_service)],
+    cursor: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> OperationListResponse:
+    return OperationListResponse(
+        **await ResourceQueries(service.database).instance_operations(
+            *identity, instance_id, cursor=cursor, limit=limit
+        )
+    )
+
+
 @router.post("/instances", tags=["实例"], status_code=202)
 async def create_instance(
     body: CreateInstanceRequest,
@@ -181,7 +254,11 @@ async def create_instance(
     identity: Annotated[tuple[Actor, UUID], Depends(current_identity)],
     service: Annotated[InstanceService, Depends(instance_service)],
 ) -> AcceptedOperation:
-    return AcceptedOperation(**await service.create(*identity, key, body.project_id, body.spec))
+    return AcceptedOperation(
+        **await service.create(
+            *identity, key, body.project_id, body.spec, site_id=body.site_id, node_id=body.node_id
+        )
+    )
 
 
 @router.delete("/instances/{instance_id}", tags=["实例"], status_code=202)

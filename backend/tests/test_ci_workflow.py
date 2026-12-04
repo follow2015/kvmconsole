@@ -29,8 +29,11 @@ def test_ci_workflow_uses_no_unavailable_marketplace_actions() -> None:
     assert "libvirt-dev" in text
     assert "/usr/local/go/bin/go mod verify" in text
     assert "/usr/local/go/bin/go build ./..." in text
+    assert "/usr/local/go/bin/go build -o bin/kvm-agent ./cmd/kvm-agent" in text
+    assert 'export KVM_GO_AGENT="$(realpath ../agent/bin/kvm-agent)"' in text
     assert "/usr/local/go/bin/go vet ./..." in text
     assert "/usr/local/go/bin/go test -race -count=1 ./..." in text
+    assert "test -x ../agent/bin/kvm-agent" in text
 
 
 @pytest.mark.skipif(
@@ -87,3 +90,24 @@ def test_ci_workflow_drops_database_outside_transaction_block() -> None:
 
     assert 'psql -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS kvm_ci WITH (FORCE)"' in text
     assert "DROP DATABASE IF EXISTS kvm_ci WITH (FORCE);" not in text
+
+
+def test_go_agent_wire_test_fails_closed_when_binary_required() -> None:
+    source = (Path(__file__).resolve().parent / "test_report_listener.py").read_text(
+        encoding="utf-8"
+    )
+    assert "KVM_GATE_SCOPE" in source, "wire 测试缺少 full 门禁感知"
+    assert "pytest.fail" in source, "wire 测试在二进制缺失时没有 fail-closed 分支"
+    assert "KVM_GO_AGENT" in source, "wire 测试未从环境读取 agent 路径"
+
+
+def test_ci_builds_go_agent_before_db_gate() -> None:
+    workflow = Path(__file__).resolve().parents[2] / ".gitea" / "workflows" / "ci.yml"
+    text = workflow.read_text(encoding="utf-8")
+    build_at = text.find("go build -o bin/kvm-agent")
+    guard_at = text.find("test -x ../agent/bin/kvm-agent")
+    export_at = text.find("export KVM_GO_AGENT")
+    assert build_at > 0
+    assert guard_at > 0
+    assert export_at > 0
+    assert build_at < guard_at < export_at, "必须先编译、再校验、最后注入 agent 路径"

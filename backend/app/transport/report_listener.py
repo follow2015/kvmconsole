@@ -63,6 +63,27 @@ class Heartbeat(BaseModel):
     model_config = ConfigDict(extra="forbid")
     agent_version: str = Field(min_length=1, max_length=100)
     protocol_version: int = Field(ge=1, le=1)
+    ready: bool = False
+    capacity: NodeCapacity | None = None
+    operations: list[
+        Literal[
+            "INSTANCE_CREATE",
+            "INSTANCE_DELETE",
+            "INSTANCE_START",
+            "INSTANCE_STOP",
+            "INSTANCE_REBOOT",
+            "IMAGE_SYNC",
+            "IMAGE_VERIFY",
+            "IMAGE_REMOVE",
+        ]
+    ] = Field(default_factory=list, max_length=32)
+
+
+class NodeCapacity(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    vcpu: int = Field(ge=0, le=1_048_576)
+    memory_mb: int = Field(ge=0, le=1_099_511_627_776)
+    disk_gb: int = Field(ge=0, le=1_099_511_627_776)
 
 
 class RotateRequest(BaseModel):
@@ -219,7 +240,12 @@ class ReportListener:
             # connection slot until the pool stalls under DB latency.
             async with asyncio.timeout(self.request_seconds):
                 await self.identity.heartbeat(
-                    peer.certificate, peer.node_id, heartbeat.agent_version
+                    peer.certificate,
+                    peer.node_id,
+                    heartbeat.agent_version,
+                    ready=heartbeat.ready,
+                    capacity=heartbeat.capacity.model_dump() if heartbeat.capacity else None,
+                    operations=heartbeat.operations,
                 )
             await respond(protocol, writer, 200, b'{"status":"accepted"}')
         elif target == (b"POST", b"/internal/v1/rotate"):

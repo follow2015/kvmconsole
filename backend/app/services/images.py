@@ -340,7 +340,11 @@ class ImageService:
     ) -> list[dict]:
         async with self.database.transaction(actor.tenant_id) as session:
             await self._admin(session, actor, session_id)
-            await self._load(session, image_id, lock=True)
+            image = await self._load(session, image_id, lock=True)
+            if action == "REMOVE":
+                use = await lifecycle.lock_use(session, image.name)
+                if use.use_count > 0:
+                    raise _problem(IMAGE_IN_USE, f"{use.use_count} instance(s) still use it", 409)
             keys = await self._targets(session, node_ids, all_nodes)
             busy = await self.replicas.request_action(session, image_id, keys, action)
             if busy:

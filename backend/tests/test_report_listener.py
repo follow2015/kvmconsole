@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import os
 import ssl
+from pathlib import Path
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -144,7 +146,15 @@ async def test_real_tls_peer_heartbeat_and_forged_body_rejected(tls_environment)
         )
         assert status == 200
         assert body == {"node_id": str(ids[0])}
-        payload = json.dumps({"agent_version": "test-1", "protocol_version": 1}).encode()
+        payload = json.dumps(
+            {
+                "agent_version": "test-1",
+                "protocol_version": 1,
+                "ready": True,
+                "capacity": {"vcpu": 8, "memory_mb": 8192, "disk_gb": 100},
+                "operations": ["INSTANCE_CREATE"],
+            }
+        ).encode()
         assert (await request(reader, writer, "POST", "/internal/v1/heartbeat", payload))[0] == 200
         async with db.transaction("verify", uuid4()) as session:
             row = (
@@ -170,6 +180,147 @@ async def test_real_tls_peer_heartbeat_and_forged_body_rejected(tls_environment)
     finally:
         writer.close()
         await writer.wait_closed()
+
+
+async def test_heartbeat_readiness_capacity_and_drain_are_authoritative(tls_environment):
+    db, _, ids, _, port, client, _ = tls_environment
+    context, _ = await client(ids[0])
+    reader, writer = await connect(port, context)
+
+    async def beat(**extra):
+        payload = {"agent_version": "test-ready", "protocol_version": 1, **extra}
+        return await request(
+            reader, writer, "POST", "/internal/v1/heartbeat", json.dumps(payload).encode()
+        )
+
+    async def row():
+        async with db.transaction("verify", uuid4()) as session:
+            return (
+                await session.execute(
+                    text("SELECT status,capacity,capabilities FROM t_node WHERE id=:n"),
+                    {"n": ids[0]},
+                )
+            ).one()
+
+    try:
+        assert (await beat())[0] == 200
+        assert (await row()).status == "OFFLINE"
+        capacity = {"vcpu": 8, "memory_mb": 8192, "disk_gb": 100}
+        assert (await beat(ready=True, capacity=capacity, operations=["INSTANCE_CREATE"]))[0] == 200
+        current = await row()
+        assert current.status == "ONLINE"
+        assert current.capacity == capacity
+        assert current.capabilities["operations"] == ["INSTANCE_CREATE"]
+        assert (await beat(ready=False))[0] == 200
+        current = await row()
+        assert current.status == "OFFLINE"
+        assert current.capacity == {}
+        assert current.capabilities["operations"] == []
+        async with db.transaction("drain", uuid4()) as session:
+            await session.execute(
+                text("UPDATE t_node SET status='DRAINING' WHERE id=:n"), {"n": ids[0]}
+            )
+        assert (await beat(ready=True, capacity=capacity, operations=["INSTANCE_CREATE"]))[0] == 200
+        assert (await row()).status == "DRAINING"
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"ready": True, "capacity": {"vcpu": -1, "memory_mb": 1000, "disk_gb": 100}},
+        {"ready": True, "capacity": {"vcpu": True, "memory_mb": 1000, "disk_gb": 100}},
+        {"ready": True, "capacity": {"vcpu": 4}},
+        {"ready": True, "operations": ["UNSUPPORTED"]},
+        {
+            "ready": True,
+            "capacity": {"vcpu": 4, "memory_mb": 1000, "disk_gb": 100, "endpoint": "forged"},
+        },
+    ],
+)
+async def test_heartbeat_rejects_invalid_admission_data(tls_environment, extra):
+    _, _, ids, _, port, client, _ = tls_environment
+    context, _ = await client(ids[0])
+    reader, writer = await connect(port, context)
+    try:
+        payload = json.dumps({"agent_version": "t", "protocol_version": 1, **extra}).encode()
+        assert (await request(reader, writer, "POST", "/internal/v1/heartbeat", payload))[0] == 422
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def test_go_agent_reports_capacity_over_real_mtls(tls_environment, tmp_path):
+    binary = Path(os.environ.get("KVM_GO_AGENT", "/opt/kvmconsole/agent/kvm-agent"))
+    if not await asyncio.to_thread(binary.is_file):
+        if os.environ.get("KVM_GATE_SCOPE") == "full":
+            pytest.fail("full gate requires the Go agent binary for the mTLS wire test")
+        pytest.skip("Go agent binary not present")
+    db, repo, ids, _, port, _, ca_file = tls_environment
+    node = ids[0]
+    key, csr = key_and_csr()
+    token = await repo.bootstrap("report-wire", uuid4(), node)
+    client_pem = await repo.enroll(token, csr, uuid4())
+    server_key, server_csr = key_and_csr()
+    server_pem = repo.ca.issue(node, server_csr, "SERVER").public_bytes(serialization.Encoding.PEM)
+    cert_file, key_file = tmp_path / "node-server.pem", tmp_path / "node-server.key"
+    client_file, client_key = tmp_path / "node-client.pem", tmp_path / "node-client.key"
+    cert_file.write_bytes(server_pem)
+    write_key(key_file, server_key)
+    client_file.write_text(client_pem)
+    write_key(client_key, key)
+    process = await asyncio.create_subprocess_exec(
+        str(binary),
+        "-listen",
+        "127.0.0.1:0",
+        "-journal",
+        str(tmp_path / "report-journal.json"),
+        "-server-cert",
+        str(cert_file),
+        "-server-key",
+        str(key_file),
+        "-node-ca",
+        str(ca_file),
+        "-libvirt-uri",
+        "test:///default",
+        "-storage-pool",
+        "default-pool",
+        "-report-url",
+        f"https://localhost:{port}",
+        "-client-cert",
+        str(client_file),
+        "-client-key",
+        str(client_key),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        async with asyncio.timeout(12):
+            while True:
+                assert process.returncode is None
+                async with db.transaction("wire-verify", uuid4()) as session:
+                    row = (
+                        await session.execute(
+                            text("SELECT status,capacity,capabilities FROM t_node WHERE id=:n"),
+                            {"n": node},
+                        )
+                    ).one()
+                if row.status == "ONLINE":
+                    break
+                await asyncio.sleep(0.1)
+        assert row.capacity == {"vcpu": 16, "memory_mb": 3072, "disk_gb": 100}
+        assert row.capabilities["ready"] is True
+        assert "INSTANCE_CREATE" in row.capabilities["operations"]
+    finally:
+        if process.returncode is None:
+            process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), 5)
+        except TimeoutError:
+            process.kill()
+            await process.wait()
 
 
 @pytest.mark.parametrize("bad", ["missing", "foreign", "unregistered", "server-purpose"])
