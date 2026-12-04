@@ -13,6 +13,7 @@ import (
 
 	"kvmconsole/agent/internal/domainxml"
 	"kvmconsole/agent/internal/executor"
+	"kvmconsole/agent/internal/imagestore"
 )
 
 // Provider opens a short-lived libvirt connection per operation. This avoids sharing
@@ -22,6 +23,7 @@ type Provider struct {
 	pool                string
 	network             string
 	allowDomainOverride bool
+	images              imagestore.Options
 }
 
 // Options names the libvirt storage pool holding base images and per-instance volumes, and the
@@ -34,6 +36,11 @@ type Options struct {
 	Pool                string
 	Network             string
 	AllowDomainOverride bool
+	// ImageCA is the PEM CA that signs the control plane's image blob endpoint; empty uses the
+	// system roots. ImageAllowHTTP permits plain-http blob URLs for lab setups only: integrity
+	// never depends on transport, the sha256 from the control plane is always enforced.
+	ImageCA        string
+	ImageAllowHTTP bool
 }
 
 // New validates that the libvirt daemon is reachable. An unreachable daemon is a startup
@@ -53,9 +60,14 @@ func New(uri string, opts Options) (*Provider, error) {
 		return nil, fmt.Errorf("connect libvirt at %s: %w", uri, err)
 	}
 	_, _ = conn.Close()
+	client, err := imagestore.NewClient(opts.ImageCA)
+	if err != nil {
+		return nil, fmt.Errorf("image CA: %w", err)
+	}
 	return &Provider{
 		uri: uri, pool: opts.Pool, network: opts.Network,
 		allowDomainOverride: opts.AllowDomainOverride,
+		images:              imagestore.Options{Client: client, AllowHTTP: opts.ImageAllowHTTP},
 	}, nil
 }
 
@@ -155,6 +167,8 @@ func (p *Provider) Run(
 		return p.create(p.domainName(instanceID, payload), payload)
 	case "INSTANCE_DELETE":
 		return p.remove(p.domainName(instanceID, payload))
+	case "IMAGE_SYNC", "IMAGE_VERIFY", "IMAGE_REMOVE":
+		return p.image(ctx, opType, payload)
 	}
 	domain, conn, err := p.domain(p.domainName(instanceID, payload))
 	if err != nil {
@@ -273,6 +287,16 @@ func (p *Provider) ensureVolume(conn *libvirt.Connect, name string, spec domainx
 		}
 	}
 	defer func() { _ = pool.Free() }()
+
+	// Serialise image-backed volume creation with IMAGE_REMOVE's in-use check:
+	// otherwise a domain can be created on an image that is being unlinked.
+	unlock, err := poolLockFromPool(pool)
+	if err != nil {
+		return "", &executor.ClassifiedError{
+			Class: executor.ClassTransientNoEffect, Msg: fmt.Sprintf("lock image pool: %v", err),
+		}
+	}
+	defer unlock()
 
 	volume, err := pool.LookupStorageVolByName(domainxml.VolumeName(name))
 	if err != nil {

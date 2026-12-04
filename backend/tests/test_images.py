@@ -70,6 +70,8 @@ async def admin_world(w, tmp_path, *, admin=True, max_bytes=1 << 20):
     w.images = ImageService(w.tenants, default_store_dir=str(store), max_bytes=max_bytes)
     w.store = store
     with psycopg.connect(raw_url()) as conn:
+        conn.execute("DELETE FROM t_image_replica")
+        conn.execute("UPDATE t_node SET status='QUARANTINED' WHERE id<>%s", (w.node_id,))
         conn.execute("DELETE FROM t_image")
         conn.execute("DELETE FROM t_system_setting")
         conn.commit()

@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     image_store_dir: str = "/var/lib/kvmconsole/images"
     image_max_bytes: int = 200 * 1024**3
     aria2c_path: str = "aria2c"
+    image_public_base_url: str | None = None
 
 
 settings = Settings()

@@ -1,4 +1,9 @@
-"""Bounded HTTP/1.1 over mutual TLS with database admission on every request."""
+"""Bounded HTTP/1.1 over mutual TLS with database admission on every request.
+
+TLS owns peer certificates. No proxy identity headers are trusted. Each process
+revalidates its own live sockets against authoritative DB state, so revocation,
+retirement and expiry close idle sessions even when notifications are lost.
+"""
 
 import asyncio
 import json
@@ -145,6 +150,10 @@ class ReportListener:
         while True:
             await asyncio.sleep(self.poll_seconds)
 
+            # Stale nodes must become OFFLINE or scheduling/alerting has no
+            # trustworthy basis. Run in the same background loop as connection
+            # revalidation so no extra service/entrypoint is required; DB errors
+            # are isolated so one bad sweep cannot kill the revalidation task.
             now = asyncio.get_running_loop().time()
             if now - self._last_sweep >= self.sweep_interval:
                 self._last_sweep = now
@@ -157,6 +166,8 @@ class ReportListener:
                 except SQLAlchemyError, OSError, ValueError, TimeoutError:
                     logger.warning("stale-offline sweep failed; will retry next interval")
 
+            # Every replica checks its own connections; no shared event cursor can
+            # cause another replica to miss revocation. DB errors fail closed.
             async def validate(writer: asyncio.StreamWriter, peer: Peer | None) -> None:
                 if peer is None:
                     return
@@ -173,6 +184,9 @@ class ReportListener:
                 ):
                     writer.transport.abort()
 
+            # One unexpected exception must not kill the revalidation task forever:
+            # otherwise revoked/quarantined connections would never be closed on
+            # this replica. Isolate per-connection failures and keep the loop alive.
             results = await asyncio.gather(
                 *(validate(writer, peer) for writer, peer in tuple(self._connections.items())),
                 return_exceptions=True,
@@ -201,6 +215,8 @@ class ReportListener:
             except ValidationError:
                 await respond(protocol, writer, 422, b'{"error":"invalid heartbeat"}')
                 return
+            # Bound the DB write too: an unbounded heartbeat would pin a
+            # connection slot until the pool stalls under DB latency.
             async with asyncio.timeout(self.request_seconds):
                 await self.identity.heartbeat(
                     peer.certificate, peer.node_id, heartbeat.agent_version

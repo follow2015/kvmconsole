@@ -14,8 +14,8 @@ def has(path: str) -> bool:
 def dev_only_tree() -> bool:
     return (
         (ROOT / "scripts" / "sync_to_deploy.py").is_file()
-        and (ROOT.parent / ".gitea" / "hooks" / "pre-commit").is_file()
-        and (ROOT.parent / "archive").is_dir()
+        and (ROOT / ".gitea" / "hooks" / "pre-commit").is_file()
+        and (ROOT / "archive").is_dir()
     )
 
 

@@ -14,6 +14,19 @@ sys.path.insert(0, str(ROOT))
 from scripts.export_openapi import export_spec  # noqa: E402
 
 MAX_DIFF_LINES = 80
+MIN_PATHS = 10
+MIN_SCHEMAS = 15
+
+
+def shape_errors(spec: dict) -> list[str]:
+    errors: list[str] = []
+    paths = len(spec.get("paths", {}))
+    schemas = len(spec.get("components", {}).get("schemas", {}))
+    if paths < MIN_PATHS:
+        errors.append(f"paths={paths} < {MIN_PATHS}")
+    if schemas < MIN_SCHEMAS:
+        errors.append(f"schemas={schemas} < {MIN_SCHEMAS}")
+    return errors
 
 
 def lines(obj: dict) -> list[str]:
@@ -32,6 +45,10 @@ def main() -> int:
         return 2
 
     actual = export_spec()
+    errors = shape_errors(actual)
+    if errors:
+        print(f"openapi contract: NARROWED ({', '.join(errors)})", file=sys.stderr)
+        return 1
     if snapshot == actual:
         print("openapi contract: OK")
         return 0

@@ -24,6 +24,7 @@
     "test_worker_faults.py",
     "test_instance_lifecycle.py",
     "test_images.py",
+    "test_image_sync.py",
     "test_release_markdown_policy.py",
     "test_go_agent_wire.py",
     "test_ci_workflow.py",
@@ -31,13 +32,16 @@
     "test_least_privilege.py",
     "test_go_agent_real_domain.py",
     "test_release_state.py",
-    "test_review_fixes.py"
+    "test_review_fixes.py",
+    "test_architecture.py",
+    "test_gate_integrity.py",
+    "test_permission_fail_open_guard.py"
   ],
   "pending": [
     {
       "path": "archive/legacy-20261130/pending-guardrails/gate_scope.py",
-      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
-      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
+      "reconnect_phase": "when incremental gate scanning is actually adopted",
+      "reason": "核心 fail-safe 已验证可用，但当前没有门禁调用 scoped()；接回会引入无消费者登记表维护负担"
     },
     {
       "path": "archive/legacy-20261130/pending-guardrails/generate_frontend_enums.py",
@@ -50,34 +54,14 @@
       "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
     },
     {
-      "path": "archive/legacy-20261130/pending-guardrails/test_architecture.py",
-      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
-      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
-    },
-    {
-      "path": "archive/legacy-20261130/pending-guardrails/test_code_hygiene_gate.py",
-      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
-      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
-    },
-    {
-      "path": "archive/legacy-20261130/pending-guardrails/test_gate_integrity.py",
-      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
-      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
-    },
-    {
       "path": "archive/legacy-20261130/pending-guardrails/test_gate_scope.py",
-      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
-      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
+      "reconnect_phase": "when incremental gate scanning is actually adopted",
+      "reason": "核心 fail-safe 已验证可用，但当前没有门禁调用 scoped()；接回会引入无消费者登记表维护负担"
     },
     {
       "path": "archive/legacy-20261130/pending-guardrails/test_pagination_bound_gate.py",
-      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
-      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
-    },
-    {
-      "path": "archive/legacy-20261130/pending-guardrails/test_permission_fail_open_guard.py",
-      "reconnect_phase": "P1 models/identity; P2 frontend where applicable",
-      "reason": "依赖已归档的模型、认证、路由数量或生成物；保留原判据，待对应组件交付时接回"
+      "reconnect_phase": "P2 list endpoints with page/page_size",
+      "reason": "当前 API 没有 GET 列表分页参数，旧断言锚定 /api/v1/instances GET；需在分页端点交付后接回"
     }
   ]
 }

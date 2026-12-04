@@ -119,6 +119,47 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "ImageNode": {
+        "properties": {
+          "agent_endpoint": {
+            "title": "Agent Endpoint",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "image_pool": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Pool"
+          },
+          "pool_key": {
+            "title": "Pool Key",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent_endpoint",
+          "id",
+          "image_pool",
+          "pool_key",
+          "status"
+        ],
+        "title": "ImageNode",
+        "type": "object"
+      },
       "ImageResponse": {
         "properties": {
           "created_at": {
@@ -402,6 +443,34 @@
         "title": "LoginRequest",
         "type": "object"
       },
+      "NodeTargets": {
+        "additionalProperties": false,
+        "properties": {
+          "all_nodes": {
+            "default": false,
+            "title": "All Nodes",
+            "type": "boolean"
+          },
+          "node_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 1000,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Node Ids"
+          }
+        },
+        "title": "NodeTargets",
+        "type": "object"
+      },
       "OperationResponse": {
         "properties": {
           "attempt": {
@@ -456,6 +525,38 @@
         "title": "OperationResponse",
         "type": "object"
       },
+      "PoolAssignment": {
+        "additionalProperties": false,
+        "properties": {
+          "node_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 1000,
+            "minItems": 1,
+            "title": "Node Ids",
+            "type": "array"
+          },
+          "pool": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pool"
+          }
+        },
+        "required": [
+          "node_ids"
+        ],
+        "title": "PoolAssignment",
+        "type": "object"
+      },
       "RefreshRequest": {
         "properties": {
           "refresh_token": {
@@ -471,6 +572,134 @@
           "refresh_token"
         ],
         "title": "RefreshRequest",
+        "type": "object"
+      },
+      "ReplicaResponse": {
+        "properties": {
+          "action": {
+            "enum": [
+              "REMOVE",
+              "SYNC",
+              "VERIFY"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "attempts": {
+            "title": "Attempts",
+            "type": "integer"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "image_id": {
+            "format": "uuid",
+            "title": "Image Id",
+            "type": "string"
+          },
+          "node_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Node Ids",
+            "type": "array"
+          },
+          "pool_key": {
+            "title": "Pool Key",
+            "type": "string"
+          },
+          "present": {
+            "title": "Present",
+            "type": "boolean"
+          },
+          "sha256_seen": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha256 Seen"
+          },
+          "size_seen": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Seen"
+          },
+          "state": {
+            "enum": [
+              "CORRUPT",
+              "FAILED",
+              "PENDING",
+              "PRESENT",
+              "RUNNING"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "synced_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Synced At"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "verified_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verified At"
+          }
+        },
+        "required": [
+          "action",
+          "attempts",
+          "error",
+          "image_id",
+          "node_ids",
+          "pool_key",
+          "present",
+          "sha256_seen",
+          "size_seen",
+          "state",
+          "synced_at",
+          "updated_at",
+          "verified_at"
+        ],
+        "title": "ReplicaResponse",
         "type": "object"
       },
       "SourceHosts": {
@@ -510,6 +739,34 @@
           "path"
         ],
         "title": "StoreRelocation",
+        "type": "object"
+      },
+      "SyncRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "all_nodes": {
+            "default": false,
+            "title": "All Nodes",
+            "type": "boolean"
+          },
+          "node_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 1000,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Node Ids"
+          }
+        },
+        "title": "SyncRequest",
         "type": "object"
       },
       "TokenResponse": {
@@ -695,6 +952,36 @@
         ]
       }
     },
+    "/api/v1/image-nodes": {
+      "get": {
+        "operationId": "image_nodes_api_v1_image_nodes_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ImageNode"
+                  },
+                  "title": "Response Image Nodes Api V1 Image Nodes Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Image Nodes",
+        "tags": [
+          "镜像"
+        ]
+      }
+    },
     "/api/v1/image-settings": {
       "get": {
         "operationId": "image_settings_api_v1_image_settings_get",
@@ -716,6 +1003,57 @@
           }
         ],
         "summary": "Image Settings",
+        "tags": [
+          "镜像"
+        ]
+      }
+    },
+    "/api/v1/image-settings/pools": {
+      "put": {
+        "description": "Nodes sharing one pool name share one image store; `pool: null` detaches them.",
+        "operationId": "assign_image_pool_api_v1_image_settings_pools_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PoolAssignment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ImageNode"
+                  },
+                  "title": "Response Assign Image Pool Api V1 Image Settings Pools Put",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Assign Image Pool",
         "tags": [
           "镜像"
         ]
@@ -1086,6 +1424,182 @@
         ]
       }
     },
+    "/api/v1/images/{image_id}/replicas": {
+      "get": {
+        "operationId": "list_replicas_api_v1_images__image_id__replicas_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "image_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Image Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ReplicaResponse"
+                  },
+                  "title": "Response List Replicas Api V1 Images  Image Id  Replicas Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Replicas",
+        "tags": [
+          "镜像"
+        ]
+      }
+    },
+    "/api/v1/images/{image_id}/replicas/remove": {
+      "post": {
+        "operationId": "remove_replicas_api_v1_images__image_id__replicas_remove_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "image_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Image Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodeTargets"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ReplicaResponse"
+                  },
+                  "title": "Response Remove Replicas Api V1 Images  Image Id  Replicas Remove Post",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Remove Replicas",
+        "tags": [
+          "镜像"
+        ]
+      }
+    },
+    "/api/v1/images/{image_id}/replicas/verify": {
+      "post": {
+        "operationId": "verify_replicas_api_v1_images__image_id__replicas_verify_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "image_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Image Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodeTargets"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ReplicaResponse"
+                  },
+                  "title": "Response Verify Replicas Api V1 Images  Image Id  Replicas Verify Post",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Verify Replicas",
+        "tags": [
+          "镜像"
+        ]
+      }
+    },
     "/api/v1/images/{image_id}/retry": {
       "post": {
         "operationId": "retry_image_api_v1_images__image_id__retry_post",
@@ -1129,6 +1643,69 @@
           }
         ],
         "summary": "Retry Image",
+        "tags": [
+          "镜像"
+        ]
+      }
+    },
+    "/api/v1/images/{image_id}/sync": {
+      "post": {
+        "description": "One-click sync to chosen nodes or all nodes; nodes sharing a pool are fetched once.",
+        "operationId": "sync_image_api_v1_images__image_id__sync_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "image_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Image Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SyncRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ReplicaResponse"
+                  },
+                  "title": "Response Sync Image Api V1 Images  Image Id  Sync Post",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Sync Image",
         "tags": [
           "镜像"
         ]

@@ -52,3 +52,4 @@ PRECONDITION_FAILED = (4004, "前置状态不满足")
 UNSUPPORTED_OPERATION = (4006, "当前实例类型不支持该操作")
 
 INTERNAL_ERROR = (9999, "未知错误")
+REPLICA_BUSY = (3022, "镜像副本正在操作，请稍后重试")

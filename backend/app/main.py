@@ -3,7 +3,7 @@
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-from app.api.routes import router
+from app.api.routes import internal_router, router
 from app.persistence.database import TenantDatabase
 from app.security.tokens import TokenCodec
 from app.domain.catalog import build_registry
@@ -41,6 +41,7 @@ async def lifespan(app: FastAPI):
             database,
             default_store_dir=settings.image_store_dir,
             max_bytes=settings.image_max_bytes,
+            blob_key=settings.jwt_signing_key.get_secret_value().encode(),
         )
     try:
         yield
@@ -51,6 +52,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
 app.include_router(router)
+app.include_router(internal_router)
 app.add_exception_handler(Exception, unhandled_error_handler)
 app.add_exception_handler(SQLAlchemyError, db_error_handler)
 app.add_exception_handler(RequestValidationError, validation_error_handler)

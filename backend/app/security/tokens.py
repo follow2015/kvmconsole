@@ -41,6 +41,9 @@ class TokenCodec:
         value = secret.get_secret_value()
         if len(value.encode()) < 32:
             raise ValueError("JWT signing key must contain at least 32 bytes")
+        # Length alone accepts trivially guessable keys ("a"*32), which would
+        # let anyone forge access/refresh tokens. Reject obvious low-entropy
+        # inputs; deployment still must inject a CSPRNG-generated secret.
         if len(set(value)) < 8:
             raise ValueError("JWT signing key has insufficient entropy")
         self._secret = secret

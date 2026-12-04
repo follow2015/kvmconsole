@@ -1,7 +1,9 @@
 """Python reference implementation of the Agent contract used to exercise the Worker end to end."""
 
 import asyncio
+import hashlib
 import json
+import urllib.request
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -13,7 +15,14 @@ from app.security.node_certificates import control_uri
 
 CONTROL = control_uri("worker").encode()
 TARGET_POWER = {"INSTANCE_START": "running", "INSTANCE_STOP": "stopped"}
-IDEMPOTENT = {*TARGET_POWER, "INSTANCE_CREATE", "INSTANCE_DELETE"}
+IDEMPOTENT = {
+    *TARGET_POWER,
+    "INSTANCE_CREATE",
+    "INSTANCE_DELETE",
+    "IMAGE_SYNC",
+    "IMAGE_VERIFY",
+    "IMAGE_REMOVE",
+}
 
 
 class AgentError(Exception):
@@ -26,6 +35,7 @@ class Hypervisor:
     def __init__(self):
         self.power: dict[str, str] = {}
         self.provisioned: set[str] = set()
+        self.images: dict[str, bytes] = {}
         self.calls: list[tuple[str, str]] = []
 
 
@@ -56,6 +66,27 @@ class ReferenceAgent(rpc.AgentCommandServicer):
         if CONTROL not in context.auth_context().get("x509_subject_alternative_name", []):
             await context.abort(grpc.StatusCode.PERMISSION_DENIED, "control identity required")
 
+    @staticmethod
+    def _download(url: str) -> bytes:
+        return urllib.request.urlopen(url).read()  # noqa: S310 - test control-plane URL
+
+    async def _image(self, request: pb.ExecuteRequest) -> dict:
+        image = json.loads(request.payload_json)["image"]
+        name, action = image["name"], request.operation_type
+        if action == "IMAGE_SYNC":
+            data = await asyncio.to_thread(self._download, image["url"])
+            digest = hashlib.sha256(data).hexdigest()
+            if digest != image["sha256"] or len(data) != image["size"]:
+                raise AgentError(pb.ERROR_CLASS_PERMANENT, f"sha256 mismatch: got {digest}")
+            self.hypervisor.images[name] = data
+        elif action == "IMAGE_REMOVE":
+            self.hypervisor.images.pop(name, None)
+            return {"removed": True}
+        elif name not in self.hypervisor.images:
+            raise AgentError(pb.ERROR_CLASS_PERMANENT, "image file missing")
+        data = self.hypervisor.images[name]
+        return {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+
     async def _run(self, request: pb.ExecuteRequest) -> None:
         record = self.records[request.operation_id]
         try:
@@ -63,7 +94,9 @@ class ReferenceAgent(rpc.AgentCommandServicer):
             if behavior:
                 await behavior(request, self.hypervisor)
             self.hypervisor.calls.append((request.operation_type, request.instance_id))
-            if request.operation_type == "INSTANCE_DELETE":
+            if request.operation_type.startswith("IMAGE_"):
+                record.update(state="SUCCEEDED", result=await self._image(request))
+            elif request.operation_type == "INSTANCE_DELETE":
                 self.hypervisor.provisioned.discard(request.instance_id)
                 self.hypervisor.power.pop(request.instance_id, None)
                 record.update(state="SUCCEEDED", result={"deleted": True})
@@ -151,7 +184,7 @@ class ReferenceAgent(rpc.AgentCommandServicer):
             return pb.ProbeReply(verdict=pb.VERDICT_ACHIEVED, evidence="hypervisor: provisioned")
         if kind == "INSTANCE_DELETE" and record["instance"] not in self.hypervisor.provisioned:
             return pb.ProbeReply(verdict=pb.VERDICT_ACHIEVED, evidence="hypervisor: absent")
-        if state == "INTERRUPTED" and kind in {"INSTANCE_CREATE", "INSTANCE_DELETE"}:
+        if state == "INTERRUPTED" and kind in IDEMPOTENT - set(TARGET_POWER):
             return pb.ProbeReply(
                 verdict=pb.VERDICT_NO_EFFECT_STOPPED,
                 evidence="interrupted; provisioning is idempotent by resource_ref",

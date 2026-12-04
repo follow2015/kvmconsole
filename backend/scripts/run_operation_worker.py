@@ -15,6 +15,7 @@ from app.persistence.database import SystemDatabase, TenantDatabase
 from app.persistence.operations import OperationRepository
 from app.worker.faults import FaultPoints
 from app.worker.image_fetch import ImageFetchWorker
+from app.worker.image_sync import ImageSyncWorker
 from service_entrypoints import build_operation_worker
 
 
@@ -69,7 +70,19 @@ async def run() -> None:
             aria2c=settings.aria2c_path,
             max_bytes=settings.image_max_bytes,
         )
-        await asyncio.gather(worker.serve(stop), images.serve(stop))
+        loops = [worker.serve(stop), images.serve(stop)]
+        if settings.image_public_base_url and settings.jwt_signing_key:
+            sync = ImageSyncWorker(
+                system,
+                NodeDirectory(system),
+                client,
+                blob_key=settings.jwt_signing_key.get_secret_value().encode(),
+                public_base_url=settings.image_public_base_url,
+            )
+            loops.append(sync.serve(stop))
+        else:
+            logger.warning("image sync disabled: KVM_IMAGE_PUBLIC_BASE_URL and JWT key required")
+        await asyncio.gather(*loops)
     finally:
         await client.close()
         await tenants.close()

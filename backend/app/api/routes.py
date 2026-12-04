@@ -3,7 +3,8 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, SecretStr
 
@@ -13,10 +14,15 @@ from app.persistence.queries import ResourceQueries
 from app.schemas.images import (
     CreateImageRequest,
     FetchImageRequest,
+    ImageNode,
     ImageResponse,
     ImageSettings,
+    NodeTargets,
+    PoolAssignment,
+    ReplicaResponse,
     SourceHosts,
     StoreRelocation,
+    SyncRequest,
 )
 from app.schemas.instances import AcceptedOperation, CreateInstanceRequest
 from app.security.tokens import unauthorized
@@ -25,6 +31,7 @@ from app.services.images import ImageService
 from app.services.instances import InstanceService
 
 router = APIRouter(prefix="/api/v1")
+internal_router = APIRouter(prefix="/internal/v1")
 bearer = HTTPBearer(auto_error=False)
 
 
@@ -275,3 +282,62 @@ async def verify_image(image_id: UUID, identity: Identity, service: Images) -> I
 async def delete_image(image_id: UUID, identity: Identity, service: Images) -> Response:
     await service.delete(*identity, image_id)
     return Response(status_code=204)
+
+
+@router.get("/image-nodes", tags=["镜像"])
+async def image_nodes(identity: Identity, service: Images) -> list[ImageNode]:
+    return [ImageNode(**row) for row in await service.nodes(*identity)]
+
+
+@router.put("/image-settings/pools", tags=["镜像"])
+async def assign_image_pool(
+    body: PoolAssignment, identity: Identity, service: Images
+) -> list[ImageNode]:
+    return [ImageNode(**r) for r in await service.assign_pool(*identity, body.pool, body.node_ids)]
+
+
+@router.get("/images/{image_id}/replicas", tags=["镜像"])
+async def list_replicas(
+    image_id: UUID, identity: Identity, service: Images
+) -> list[ReplicaResponse]:
+    return [ReplicaResponse(**row) for row in await service.replica_list(*identity, image_id)]
+
+
+@router.post("/images/{image_id}/sync", tags=["镜像"], status_code=202)
+async def sync_image(
+    image_id: UUID, body: SyncRequest, identity: Identity, service: Images
+) -> list[ReplicaResponse]:
+    rows = await service.sync(*identity, image_id, body.node_ids, body.all_nodes)
+    return [ReplicaResponse(**row) for row in rows]
+
+
+@router.post("/images/{image_id}/replicas/verify", tags=["镜像"], status_code=202)
+async def verify_replicas(
+    image_id: UUID, body: NodeTargets, identity: Identity, service: Images
+) -> list[ReplicaResponse]:
+    rows = await service.act_on_replicas(
+        *identity, image_id, body.node_ids, body.all_nodes, "VERIFY"
+    )
+    return [ReplicaResponse(**row) for row in rows]
+
+
+@router.post("/images/{image_id}/replicas/remove", tags=["镜像"], status_code=202)
+async def remove_replicas(
+    image_id: UUID, body: NodeTargets, identity: Identity, service: Images
+) -> list[ReplicaResponse]:
+    rows = await service.act_on_replicas(
+        *identity, image_id, body.node_ids, body.all_nodes, "REMOVE"
+    )
+    return [ReplicaResponse(**row) for row in rows]
+
+
+@internal_router.get("/images/{image_id}/blob", include_in_schema=False)
+async def image_blob(
+    image_id: UUID, token: Annotated[str, Query(min_length=1, max_length=300)], service: Images
+) -> FileResponse:
+    path, sha256, _ = await service.blob(image_id, token)
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        headers={"X-Content-SHA256": sha256, "Cache-Control": "no-store"},
+    )

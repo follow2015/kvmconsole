@@ -34,6 +34,8 @@ func main() {
 	libvirtURI := flag.String("libvirt-uri", "qemu:///system", "libvirt connection URI")
 	pool := flag.String("storage-pool", "default", "libvirt storage pool with base images and instance volumes")
 	network := flag.String("network", "default", "libvirt network guests attach to")
+	imageCA := flag.String("image-ca", "", "PEM CA for the control plane image blob endpoint (default system roots)")
+	imageHTTP := flag.Bool("image-allow-http", false, "allow plain-http image URLs (lab only; sha256 is still enforced)")
 	revocations := flag.String("revocations", "", "PEM CRL or hex serial list (one per line)")
 	// TEST ONLY: let a payload "domain" override the instance UUID as the libvirt domain.
 	// Production launchers must leave this false so operations cannot be redirected away
@@ -54,10 +56,16 @@ func main() {
 		"INSTANCE_REBOOT": {Replayable: false},
 		"INSTANCE_CREATE": {Replayable: true, Presence: "present"},
 		"INSTANCE_DELETE": {Replayable: true, Presence: "absent"},
+		"IMAGE_SYNC":      {Replayable: true},
+		"IMAGE_VERIFY":    {Replayable: true},
+		"IMAGE_REMOVE":    {Replayable: true},
 	}
 	// A nil *Provider inside the interface would not be nil, so only pass a working provider.
 	var provider executor.Provider
-	if p, err := libvirtprovider.New(*libvirtURI, libvirtprovider.Options{Pool: *pool, Network: *network, AllowDomainOverride: *allowDomainOverride}); err != nil {
+	if p, err := libvirtprovider.New(*libvirtURI, libvirtprovider.Options{
+		Pool: *pool, Network: *network, AllowDomainOverride: *allowDomainOverride,
+		ImageCA: *imageCA, ImageAllowHTTP: *imageHTTP,
+	}); err != nil {
 		log.Printf("libvirt provider unavailable (operations fail closed): %v", err)
 	} else {
 		provider = p

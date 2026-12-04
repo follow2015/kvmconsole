@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from pathlib import Path
 from uuid import UUID
 
 from app.core.errors import (
@@ -11,7 +12,10 @@ from app.core.errors import (
     IMAGE_NOT_FOUND,
     IMAGE_STORE_ERROR,
     INVALID_STATE,
+    NODE_NOT_FOUND,
     NO_PERMISSION,
+    REPLICA_BUSY,
+    TOKEN_INVALID,
     BizError,
 )
 from app.domain.operations import Actor, Conflict
@@ -25,9 +29,13 @@ from app.images.store import (
 )
 from app.persistence.database import TenantDatabase
 from app.persistence.identity import IdentityRepository
+from app.persistence.image_replicas import ReplicaRepository, pool_key
 from app.persistence.images import SOURCES_KEY, STORE_KEY, ImageRepository
 from app.persistence.models import Image
+from app.security import blob_tokens
 from app.security.tokens import unauthorized
+
+PLATFORM = UUID(int=0)
 
 HOST_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789.-")
 
@@ -43,7 +51,10 @@ class ImageService:
         *,
         default_store_dir: str,
         max_bytes: int = 200 * 1024**3,
+        blob_key: bytes = b"",
     ):
+        self.blob_key = blob_key
+        self.replicas = ReplicaRepository()
         self.database = database
         self.identity = IdentityRepository()
         self.images = ImageRepository()
@@ -236,6 +247,8 @@ class ImageService:
         async with self.database.transaction(actor.tenant_id) as session:
             await self._admin(session, actor, session_id)
             image = await self._load(session, image_id, lock=True)
+            if await self.replicas.has_any(session, image_id):
+                raise _problem(INVALID_STATE, "remove the image from every pool first", 409)
             root = await self._root(session)
             await self.images.remove(session, image_id)
         await asyncio.to_thread(ImageStore(root).remove, image.id)
@@ -289,3 +302,113 @@ class ImageService:
             await self._admin(session, actor, session_id)
             await self.images.put_setting(session, STORE_KEY, {"path": str(new.root)})
         return await self.settings(actor, session_id)
+
+    async def _targets(self, session, node_ids: list[UUID] | None, all_nodes: bool):
+        try:
+            nodes = await self.replicas.nodes(session, None if all_nodes else node_ids)
+        except LookupError as exc:
+            raise BizError(*NODE_NOT_FOUND, http_status=404) from exc
+        return {pool_key(node) for node in nodes}
+
+    async def sync(
+        self, actor: Actor, session_id: UUID, image_id: UUID, node_ids, all_nodes: bool
+    ) -> list[dict]:
+        async with self.database.transaction(actor.tenant_id) as session:
+            await self._admin(session, actor, session_id)
+            image = await self._load(session, image_id, lock=True)
+            if image.status != "READY":
+                raise BizError(*INVALID_STATE, http_status=409)
+            keys = await self._targets(session, node_ids, all_nodes)
+            busy = await self.replicas.request_sync(session, image_id, keys)
+            if busy:
+                raise BizError(*REPLICA_BUSY, http_status=409)
+            return await self._replica_views(session, image_id)
+
+    async def act_on_replicas(
+        self,
+        actor: Actor,
+        session_id: UUID,
+        image_id: UUID,
+        node_ids,
+        all_nodes: bool,
+        action: str,
+    ) -> list[dict]:
+        async with self.database.transaction(actor.tenant_id) as session:
+            await self._admin(session, actor, session_id)
+            await self._load(session, image_id, lock=True)
+            keys = await self._targets(session, node_ids, all_nodes)
+            busy = await self.replicas.request_action(session, image_id, keys, action)
+            if busy:
+                raise BizError(*REPLICA_BUSY, http_status=409)
+            return await self._replica_views(session, image_id)
+
+    async def replica_list(self, actor: Actor, session_id: UUID, image_id: UUID) -> list[dict]:
+        async with self.database.transaction(actor.tenant_id) as session:
+            await self._session_user(session, actor, session_id)
+            await self._load(session, image_id)
+            return await self._replica_views(session, image_id)
+
+    async def _replica_views(self, session, image_id: UUID) -> list[dict]:
+        pools = await self.replicas.pools(session)
+        columns = (
+            "action",
+            "state",
+            "present",
+            "error",
+            "attempts",
+            "sha256_seen",
+            "size_seen",
+            "synced_at",
+            "verified_at",
+            "updated_at",
+        )
+        return [
+            {
+                "image_id": replica.image_id,
+                "pool_key": replica.pool_key,
+                "node_ids": [n.id for n in pools.get(replica.pool_key, [])],
+                **{column: getattr(replica, column) for column in columns},
+            }
+            for replica in await self.replicas.for_image(session, image_id)
+        ]
+
+    async def nodes(self, actor: Actor, session_id: UUID) -> list[dict]:
+        async with self.database.transaction(actor.tenant_id) as session:
+            await self._admin(session, actor, session_id)
+            return [
+                {
+                    "id": node.id,
+                    "agent_endpoint": node.agent_endpoint,
+                    "status": node.status,
+                    "image_pool": node.image_pool,
+                    "pool_key": pool_key(node),
+                }
+                for node in await self.replicas.nodes(session)
+            ]
+
+    async def assign_pool(
+        self, actor: Actor, session_id: UUID, pool: str | None, node_ids: list[UUID]
+    ) -> list[dict]:
+        async with self.database.transaction(actor.tenant_id) as session:
+            await self._admin(session, actor, session_id)
+            try:
+                await self.replicas.assign_pool(session, pool, node_ids)
+            except LookupError as exc:
+                raise BizError(*NODE_NOT_FOUND, http_status=404) from exc
+        return await self.nodes(actor, session_id)
+
+    async def blob(self, image_id: UUID, token: str) -> tuple[Path, str, int]:
+        bound = blob_tokens.verify(self.blob_key, image_id, token) if self.blob_key else None
+        if bound is None:
+            raise BizError(*TOKEN_INVALID, http_status=403)
+        async with self.database.transaction(PLATFORM) as session:
+            image = await self.images.get(session, image_id)
+            if image is None or image.status != "READY":
+                raise BizError(*IMAGE_NOT_FOUND, http_status=404)
+            if image.sha256 != bound:
+                raise BizError(*TOKEN_INVALID, http_status=403)
+            root, size = await self._root(session), image.size_bytes
+        path = ImageStore(root).final_path(image_id)
+        if not path.is_file():
+            raise BizError(*IMAGE_NOT_FOUND, http_status=404)
+        return path, bound, int(size or 0)

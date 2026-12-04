@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""轻量凭证扫描（精简自 ipip scripts/scan-secrets.py）。"""
+"""轻量凭证扫描（精简自 ipip scripts/scan-secrets.py）。
+
+命中形态（不做泛熵检测，避免把 commit SHA / uv.lock 哈希误报成密钥）：
+1. ``token/password/secret/api_key = "值"`` 且值长度 >= 12；
+2. ``Authorization: token <40位十六进制>``；
+3. PEM 私钥头。
+
+用法：
+    python scripts/scan_secrets.py             # 扫描仓库
+    python scripts/scan_secrets.py --self-test # 自检：注入违规样本验证判据有效
+"""
 
 from __future__ import annotations
 
@@ -19,8 +29,15 @@ SKIP_DIRS = {
     "dist",
     "build",
     "venv",
+    # vendored 第三方静态资源（noVNC 1.7.0）：源码里的 JS 变量名（如
+    # `secret` 后跟赋值形态的 JS 变量名）会被判据误报。排除扫描由 manifest.json 的
+    # SHA-256 校验门禁兜底（tests/test_console.py::test_novnc_assets_hashes），
+    # 篡改 vendor 文件仍会被哈希门禁抓到，不是放任。
     "novnc",
 }
+# 虚拟环境目录按前缀排除：本仓叫 .venv314（不是 .venv），写死名单会漏。
+# 漏了就会把 venv 里第三方库的源码（如 pip 的 auth.py）报成"明文凭证"，
+# 门禁必红且与项目代码无关。
 VENV_PREFIX = ".venv"
 SKIP_FILES = {"uv.lock", "package-lock.json", "pnpm-lock.yaml", "scan_secrets.py"}
 SUFFIXES = {
@@ -34,6 +51,7 @@ SUFFIXES = {
     ".ini",
     ".example",
     ".txt",
+    # 前端源码也纳入（评审 M12）：此前 .mjs/.ts/.tsx 不在扫描面，硬编码口令漏网。
     ".mjs",
     ".js",
     ".ts",
@@ -50,6 +68,7 @@ ASSIGNMENT_RE = re.compile(
 BEARER_RE = re.compile(r"(?i)authorization\s*[:=]\s*['\"]?token\s+([0-9a-f]{40})\b")
 PEM_RE = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")
 
+# 示例/占位值不算泄漏（必须显式登记，不能靠"看起来像占位"）
 ALLOWED_VALUES = {
     "your-token-here",
     "changeme",
@@ -79,6 +98,7 @@ def iter_files() -> list[Path]:
 
 def scan_text(text: str, label: str) -> list[str]:
     findings: list[str] = []
+    # 显式豁免：脱敏/扫描测试里的合成样本，必须逐行标注理由
     text = "\n".join(
         line for line in text.splitlines() if "pragma: allow-secret-fixture" not in line
     )

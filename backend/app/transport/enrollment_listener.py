@@ -36,6 +36,7 @@ class EnrollmentRequest(BaseModel):
 
 
 class FailureLimiter:
+    """Sliding-window failure counter per source with bounded memory."""
 
     def __init__(
         self,

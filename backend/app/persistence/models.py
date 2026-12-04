@@ -98,6 +98,7 @@ class Node(Identity, Base):
     capabilities: Mapped[dict] = mapped_column(JSONB, server_default="{}")
     capacity: Mapped[dict] = mapped_column(JSONB, server_default="{}")
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    image_pool: Mapped[str | None] = mapped_column(String(64))
 
 
 class Instance(Identity, Base):
@@ -390,4 +391,34 @@ class SystemSetting(Base):
     __tablename__ = "t_system_setting"
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[dict] = mapped_column(JSONB)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ImageReplica(Base):
+
+    __tablename__ = "t_image_replica"
+    __table_args__ = (
+        CheckConstraint("action IN ('SYNC', 'VERIFY', 'REMOVE')", name="action"),
+        CheckConstraint(
+            "state IN ('PENDING', 'RUNNING', 'PRESENT', 'FAILED', 'CORRUPT')", name="state"
+        ),
+        Index("ix_t_image_replica_work", "state", "next_attempt_at"),
+    )
+    image_id: Mapped[UUID] = mapped_column(ForeignKey("t_image.id"), primary_key=True)
+    pool_key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    action: Mapped[str] = mapped_column(String(8), server_default="SYNC")
+    state: Mapped[str] = mapped_column(String(8), server_default="PENDING")
+    present: Mapped[bool] = mapped_column(server_default="false")
+    node_id: Mapped[UUID | None] = mapped_column(ForeignKey("t_node.id"))
+    attempts: Mapped[int] = mapped_column(server_default="0")
+    error: Mapped[str | None] = mapped_column(String(500))
+    op_id: Mapped[UUID | None] = mapped_column()
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    sha256_seen: Mapped[str | None] = mapped_column(CHAR(64))
+    size_seen: Mapped[int | None] = mapped_column(BigInteger)
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

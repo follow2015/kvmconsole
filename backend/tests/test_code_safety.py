@@ -1,6 +1,7 @@
 """独立代码安全判据；旧领域门禁保留待接回。"""
 
 import ast
+import re
 import unicodedata
 from collections import defaultdict
 from pathlib import Path
@@ -9,6 +10,7 @@ from tests import repo_source
 
 pytestmark = pytest.mark.smoke
 ROOT = Path(__file__).resolve().parents[1]
+HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 
 
 def _py_tree(rel):
@@ -129,3 +131,77 @@ def test_5xx_never_echoes_raw_exception() -> None:
     assert raw_lines, "未发现 str(exc)（判据可能已失效）"
     leaked = raw_lines - debug_lines
     assert not leaked, f"5xx 响应可能在非 debug 分支回显异常原文：行 {sorted(leaked)}"
+
+
+def test_no_duplicate_api_routes() -> None:
+    seen: dict[tuple[str, str], str] = {}
+    total = 0
+    for path in repo_source.source_files("app/api"):
+        if path.stem == "__init__":
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        tree = _py_tree(rel)
+        prefix = ""
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            if not any(isinstance(t, ast.Name) and t.id == "router" for t in node.targets):
+                continue
+            if isinstance(node.value, ast.Call):
+                for kw in node.value.keywords:
+                    if kw.arg == "prefix" and isinstance(kw.value, ast.Constant):
+                        prefix = str(kw.value.value)
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for deco in node.decorator_list:
+                if not (isinstance(deco, ast.Call) and isinstance(deco.func, ast.Attribute)):
+                    continue
+                methods = {deco.func.attr.upper()}
+                if deco.func.attr == "api_route":
+                    methods = set()
+                    for kw in deco.keywords:
+                        if kw.arg != "methods" or not isinstance(
+                            kw.value, (ast.List, ast.Tuple, ast.Set)
+                        ):
+                            continue
+                        methods.update(
+                            element.value.upper()
+                            for element in kw.value.elts
+                            if isinstance(element, ast.Constant) and isinstance(element.value, str)
+                        )
+                methods &= HTTP_METHODS
+                if not methods or not deco.args or not isinstance(deco.args[0], ast.Constant):
+                    continue
+                path = prefix + str(deco.args[0].value)
+                for method in sorted(methods):
+                    key = (path, method)
+                    total += 1
+                    assert key not in seen, f"路由冲突 {key}: {seen.get(key)} vs {rel}"
+                    seen[key] = rel
+    assert total >= 10, f"只扫描到 {total} 条路由（覆盖面失效）"
+
+
+def test_alembic_revision_chain_sane() -> None:
+    revisions: set[str] = set()
+    downs: set[str] = set()
+    for path in (ROOT / "alembic" / "versions").glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        rev = re.search(r"(?m)^revision\s*=\s*['\"]([^'\"]+)", text)
+        assert rev, f"{path.name} 缺少 revision"
+        assert rev.group(1) not in revisions, f"重复 revision：{rev.group(1)}"
+        revisions.add(rev.group(1))
+        down = re.search(r"(?m)^down_revision\s*=\s*(.*)$", text)
+        if down:
+            expr = ast.parse(down.group(1).strip(), mode="eval").body
+            if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+                downs.add(expr.value)
+            elif isinstance(expr, (ast.Tuple, ast.List)):
+                downs.update(
+                    element.value
+                    for element in expr.elts
+                    if isinstance(element, ast.Constant) and isinstance(element.value, str)
+                )
+    assert revisions, "未发现任何迁移（覆盖面失效）"
+    heads = revisions - downs
+    assert len(heads) == 1, f"迁移链应只有一个 head，实际为：{sorted(heads)}"

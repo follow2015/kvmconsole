@@ -1,4 +1,9 @@
-"""Claims operations, drives them through the node Agent and settles them with explicit evidence."""
+"""Claims operations, drives them through the node Agent and settles them with explicit evidence.
+
+The Agent call is idempotent on (operation_id, request_hash): ambiguous transport failures are
+retried, never classified as "no effect". Giving up yields RESULT_UNKNOWN; reconciliation later asks
+the Agent for a read-only verdict.
+"""
 
 import asyncio
 import hashlib
@@ -40,6 +45,7 @@ _ERROR_CLASSES = {
     pb.ERROR_CLASS_RESULT_UNKNOWN: ErrorClass.RESULT_UNKNOWN,
     pb.ERROR_CLASS_POSTPROCESS_FAILED: ErrorClass.POSTPROCESS_FAILED,
 }
+# The Agent refused before executing anything.
 _REFUSED = {grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.PERMISSION_DENIED}
 _REJECTED = {
     grpc.StatusCode.INVALID_ARGUMENT,
@@ -49,10 +55,14 @@ _REJECTED = {
 
 
 def _pair_matches(certificate_pem: bytes, private_key_pem: bytes) -> bool:
+    """A half-written rotation (new certificate, old key) must never be installed."""
     try:
         certificate = x509.load_pem_x509_certificate(certificate_pem)
         key = serialization.load_pem_private_key(private_key_pem, password=None)
     except ValueError, TypeError:
+        # Malformed PEM, an encrypted key, or an unsupported algorithm must be
+        # treated as a failed pair — never propagate and kill the identity watcher
+        # (which would take down the whole Worker via serve()'s task group).
         return False
     der = serialization.Encoding.DER
     spki = serialization.PublicFormat.SubjectPublicKeyInfo
@@ -358,6 +368,14 @@ class OperationWorker:
         task.add_done_callback(self._tasks.discard)
 
     async def dispatch(self) -> int:
+        """Claim due operations with a per-tenant quota, rotating the start tenant.
+
+        An unbounded ``while`` per tenant let a single backlogged tenant occupy
+        every concurrency slot and starve the rest. Each pass claims at most
+        ``max_per_tenant`` per tenant, and the tenant order rotates every cycle
+        so a heavy tenant cannot always go first. Overall concurrency is still
+        capped by ``_slots``.
+        """
         started = 0
         tenants = await self._tenants_with(
             "state IN ('ACCEPTED','RETRY_WAIT') AND next_attempt_at <= clock_timestamp()"
@@ -393,6 +411,7 @@ class OperationWorker:
         return count
 
     async def reconcile(self) -> int:
+        """Ask the Agent about UNKNOWN operations; only decisive verdicts change state."""
         settled = 0
         for tenant_id in await self._tenants_with("state = 'UNKNOWN'"):
             async with self.tenants.transaction(tenant_id) as session:
@@ -460,6 +479,7 @@ class OperationWorker:
         return 1
 
     async def stuck_operations(self, min_age_seconds: float) -> list[tuple[UUID, UUID, float]]:
+        """NEEDS_RECONCILE operations older than the threshold across all tenants (tenant, op, age)."""
         if min_age_seconds < 0:
             raise ValueError("non-negative age required")
         async with self.system.transaction(f"worker:{self.owner}", uuid4()) as session:
@@ -475,6 +495,7 @@ class OperationWorker:
             return [(row.tenant_id, row.id, float(row.age)) for row in rows]
 
     async def alert_stuck(self) -> int:
+        """Log one error per operation stuck beyond the SLA; the log line is the alert signal."""
         stuck = await self.stuck_operations(self.stuck_alert_seconds)
         for tenant_id, operation_id, age in stuck:
             logger.error(
@@ -496,11 +517,13 @@ class OperationWorker:
                     await stop.wait()
 
     async def cycle(self) -> None:
+        """Full cycle (expire + reconcile + dispatch) — used by tests and drills."""
         await self.expire()
         await self.reconcile()
         await self.dispatch()
 
     async def _dispatch_loop(self, stop: asyncio.Event) -> None:
+        """Hot path: expire + dispatch only. Reconcile must not block dispatch."""
         while not stop.is_set():
             try:
                 await self.expire()
@@ -512,6 +535,11 @@ class OperationWorker:
                     await stop.wait()
 
     async def _reconcile_loop(self, stop: asyncio.Event) -> None:
+        """Slow path: probe UNKNOWN operations on its own cadence.
+
+        Each probe waits up to wait_seconds+5; a black-holed node cannot delay
+        admission of fresh work because this loop is independent of dispatch.
+        """
         while not stop.is_set():
             try:
                 await self.reconcile()
@@ -522,6 +550,13 @@ class OperationWorker:
                     await stop.wait()
 
     async def _identity_watch(self, stop: asyncio.Event) -> None:
+        """Hot-reload the control certificate when it is rotated on disk.
+
+        Control client certs expire (7..365 days). Without this, a rotated cert
+        would require a Worker restart. The issuance script rewrites the pair
+        atomically; content-hash change triggers AgentClient.replace_identity,
+        which drains old channels so no Agent sees a stale identity.
+        """
         cert_file = self.cert_file
         key_file = self.key_file
         if cert_file is None or key_file is None:
@@ -580,6 +615,7 @@ class OperationWorker:
         await asyncio.gather(*self._tasks, return_exceptions=True)
 
     async def idle(self, limit_seconds: float = 30) -> None:
+        """Wait until all started operations have settled (tests, graceful shutdown)."""
         async with asyncio.timeout(limit_seconds):
             while self._tasks:
                 await asyncio.gather(*tuple(self._tasks), return_exceptions=True)

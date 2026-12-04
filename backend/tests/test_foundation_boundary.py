@@ -55,3 +55,30 @@ def test_contract_snapshot_matches_code():
     from scripts.export_openapi import export_spec
 
     assert json.loads((ROOT / "openapi.json").read_text()) == export_spec()
+
+
+def test_contract_shape_lower_bounds():
+    from scripts.check_openapi import shape_errors
+
+    empty = {"paths": {}, "components": {"schemas": {}}}
+    assert shape_errors(empty), "空契约未被防缩水下界拦住"
+
+    boundary = {
+        "paths": {f"/p{i}": {} for i in range(10)},
+        "components": {"schemas": {f"S{i}": {} for i in range(15)}},
+    }
+    assert not shape_errors(boundary), "边界值被误判为缩水"
+
+    narrow_paths = {
+        "paths": {f"/p{i}": {} for i in range(9)},
+        "components": {"schemas": {f"S{i}": {} for i in range(15)}},
+    }
+    assert shape_errors(narrow_paths), "paths 少于 10 未被拦住"
+
+    narrow_schemas = {
+        "paths": {f"/p{i}": {} for i in range(10)},
+        "components": {"schemas": {f"S{i}": {} for i in range(14)}},
+    }
+    assert shape_errors(narrow_schemas), "schemas 少于 15 未被拦住"
+
+    assert not shape_errors(json.loads((ROOT / "openapi.json").read_text())), "当前快照未达下界"

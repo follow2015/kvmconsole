@@ -1,7 +1,13 @@
 package libvirtprovider
 
 import (
+	"fmt"
+	"strings"
 	"testing"
+	"time"
+
+	"kvmconsole/agent/internal/executor"
+	"kvmconsole/agent/internal/imagestore"
 )
 
 // TestDomainNameIsStrictByDefault guards the production boundary: an operation's
@@ -26,5 +32,69 @@ func TestDomainNameIsStrictByDefault(t *testing.T) {
 	}
 	if got := fixture.domainName("instance-uuid", []byte(`not json`)); got != "instance-uuid" {
 		t.Fatalf("fixture malformed domainName = %q, want instance-uuid", got)
+	}
+}
+
+func TestValidSHA256IsStrict(t *testing.T) {
+	valid := "a" + strings.Repeat("0", 63)
+	if !validSHA256(valid) {
+		t.Fatal("valid lowercase digest rejected")
+	}
+	for _, bad := range []string{
+		"", strings.Repeat("A", 64), strings.Repeat("0", 63), strings.Repeat("g", 64),
+	} {
+		if validSHA256(bad) {
+			t.Fatalf("accepted invalid digest %q", bad)
+		}
+	}
+}
+
+func TestPoolLockIsMutuallyExclusive(t *testing.T) {
+	dir := t.TempDir()
+	first, err := poolLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first()
+	locked := make(chan struct{})
+	go func() {
+		second, err := poolLock(dir)
+		if err == nil {
+			second()
+		}
+		close(locked)
+	}()
+	select {
+	case <-locked:
+		t.Fatal("second lock acquired while first was held")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+
+func TestImageFailureClassification(t *testing.T) {
+	// Node-local problems must be transient so the control plane can try
+	// another replica in the same pool; content errors stay permanent.
+	permanent := []error{
+		&imagestore.Error{Permanent: true, Msg: "sha256 mismatch"},
+	}
+	transient := []error{
+		imagestore.ErrNotFound,
+		fmt.Errorf("storage pool missing"),
+		&imagestore.Error{Msg: "network timeout"},
+	}
+	for _, err := range permanent {
+		got := imageFailure(err)
+		classified, ok := got.(*executor.ClassifiedError)
+		if !ok || classified.Class != executor.ClassPermanent {
+			t.Fatalf("content error %v classified as %v", err, got)
+		}
+	}
+	for _, err := range transient {
+		got := imageFailure(err)
+		classified, ok := got.(*executor.ClassifiedError)
+		if !ok || classified.Class != executor.ClassTransientNoEffect {
+			t.Fatalf("node-local error %v classified as %v", err, got)
+		}
 	}
 }
